@@ -14,6 +14,7 @@ standalone = ["dep:tokio", "dep:axum", "dep:tokio-stream", "dep:futures-util"]
 online-updater = ["dep:ureq"]
 ocr = ["dep:ocr-rs"]
 ocr-from-source = ["ocr", "ocr-rs/build-mnn-from-source"]
+ocr-static = ["ocr", "ocr-rs/mnn-static"]
 
 [lib]
 name = "app_lib"

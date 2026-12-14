@@ -244,18 +244,39 @@ if [ "$MODE" = "ocr" ] || [ "$MODE" = "all" ]; then
   echo "▶ [OCR版] 编译 ticketchan-kylin (standalone + PP-OCRv6)..."
   OCR_FEATURES="standalone,ocr"
   if [ "${OCR_FROM_SOURCE:-1}" = "1" ]; then
-    OCR_FEATURES="standalone,ocr-from-source"
-    echo "  (使用 ocr-from-source 本地源码编译 MNN，严格锁定 glibc <= 2.31 与 GLIBCXX <= 3.4.28)"
-    if [ -z "${MNN_SOURCE_DIR:-}" ]; then
-      MNN_SRC="$CACHE_DIR/MNN-3.4.1"
-      if [ ! -f "$MNN_SRC/CMakeLists.txt" ]; then
-        echo "  ▶ 获取 MNN 3.4.1 源码到缓存目录..."
-        rm -rf "$MNN_SRC"
-        git clone --depth=1 --branch=3.4.1 https://github.com/alibaba/MNN.git "$MNN_SRC" || \
-          git clone --depth=1 --branch=3.4.1 https://gh-proxy.com/https://github.com/alibaba/MNN.git "$MNN_SRC"
-      fi
-      export MNN_SOURCE_DIR="$MNN_SRC"
+    OCR_FEATURES="standalone,ocr-static"
+    MNN_SRC="${MNN_SOURCE_DIR:-$CACHE_DIR/MNN-3.4.1}"
+    MNN_BUILD="$CACHE_DIR/MNN-3.4.1-build-${ARCH_LABEL}"
+    if [ ! -f "$MNN_SRC/CMakeLists.txt" ]; then
+      echo "  ▶ 获取 MNN 3.4.1 源码到缓存目录..."
+      rm -rf "$MNN_SRC"
+      git clone --depth=1 --branch=3.4.1 https://github.com/alibaba/MNN.git "$MNN_SRC" || \
+        git clone --depth=1 --branch=3.4.1 https://gh-proxy.com/https://github.com/alibaba/MNN.git "$MNN_SRC"
     fi
+    if [ ! -f "$MNN_BUILD/libMNN.a" ]; then
+      echo "  ▶ 本地源码编译通用 ARMv8/NEON 静态库 libMNN.a（禁用 ARM82/i8mm/SME2，兼容 GCC 9 与全系飞腾/鲲鹏 CPU）..."
+      rm -rf "$MNN_BUILD"
+      cmake -S "$MNN_SRC" -B "$MNN_BUILD" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DMNN_BUILD_SHARED_LIBS=OFF \
+        -DMNN_SEP_BUILD=OFF \
+        -DMNN_BUILD_TOOLS=OFF \
+        -DMNN_BUILD_DEMO=OFF \
+        -DMNN_BUILD_TEST=OFF \
+        -DMNN_BUILD_BENCHMARK=OFF \
+        -DMNN_BUILD_QUANTOOLS=OFF \
+        -DMNN_BUILD_CONVERTER=OFF \
+        -DMNN_ARM82=OFF \
+        -DMNN_SME2=OFF \
+        -DMNN_SUPPORT_BF16=OFF \
+        -DMNN_LOW_MEMORY=OFF
+      cmake --build "$MNN_BUILD" --target MNN -j"$(nproc)"
+    else
+      echo "  ✓ 复用缓存的 libMNN.a: $MNN_BUILD/libMNN.a"
+    fi
+    export MNN_LIB_DIR="$MNN_BUILD"
+    export MNN_INCLUDE_DIR="$MNN_SRC/include"
   fi
   cargo build --manifest-path "$ROOT_DIR/src-tauri/Cargo.toml" \
     --release --no-default-features --features "$OCR_FEATURES" --bin ticketchan-kylin
