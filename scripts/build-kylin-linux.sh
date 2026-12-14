@@ -313,7 +313,7 @@ if [ "$MODE" = "ocr" ] || [ "$MODE" = "all" ]; then
         )
       fi
       cmake -S "$MNN_SRC" -B "$MNN_BUILD" "${MNN_CMAKE_FLAGS[@]}"
-      cmake --build "$MNN_BUILD" --target MNN -j"$(nproc)"
+      cmake --build "$MNN_BUILD" --target MNN -- -j"$(nproc)"
     else
       echo "  ✓ 复用缓存的 libMNN.a: $MNN_BUILD/libMNN.a"
     fi
