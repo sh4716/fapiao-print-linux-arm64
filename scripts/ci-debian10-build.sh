@@ -26,11 +26,19 @@ APT_EOF
 echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends \
-  ca-certificates curl git build-essential pkg-config \
-  cmake clang-13 libclang-13-dev \
-  python3 tar gzip fonts-wqy-microhei
+for attempt in 1 2 3; do
+  if apt-get update && apt-get install -y --no-install-recommends --fix-missing \
+    ca-certificates curl git build-essential pkg-config \
+    cmake clang-13 libclang-13-dev \
+    python3 tar gzip fonts-wqy-microhei; then
+    break
+  fi
+  echo "⚠ apt-get 第 ${attempt} 次尝试失败，5 秒后重试..."
+  if [ "$attempt" -eq 3 ]; then
+    exit 1
+  fi
+  sleep 5
+done
 
 echo "=== 工具链基线验证 ==="
 ldd --version | head -n 1
