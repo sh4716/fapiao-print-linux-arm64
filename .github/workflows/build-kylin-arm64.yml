@@ -28,7 +28,7 @@ jobs:
     permissions:
       contents: write
     # GitHub 原生免费 ARM64 Runner + Ubuntu 20.04 容器：
-    # 编译底座与银河麒麟 V10 SP1 完全一致（glibc 2.31 + GCC 9.3 GLIBCXX_3.4.28），
+    # 编译底座与银河麒麟 V10 SP1 完全一致（glibc 2.31 + GCC 9.3/9.4 GLIBCXX_3.4.28），
     # 产出的轻量版与 OCR 版二进制均可直接拷贝到飞腾 D3000 离线内网运行！
     runs-on: ubuntu-24.04-arm
     container:
@@ -65,12 +65,38 @@ jobs:
           restore-keys: |
             kylin-arm64-cargo-
 
-      - name: Build & verify Kylin V10 SP1 ARM64 offline packages
+      - name: Build & verify Lightweight (kylin_arm64)
+        if: ${{ (github.event.inputs.mode || 'all') != 'ocr' }}
+        run: |
+          set -o pipefail
+          if ! bash scripts/build-kylin-linux.sh light 2>&1 | tee /tmp/build-light.log; then
+            tail -n 30 /tmp/build-light.log | while IFS= read -r line; do
+              echo "::error::[light] $line"
+            done
+            exit 1
+          fi
+
+      - name: Build & verify OCR (kylin_arm64_ocr)
+        if: ${{ (github.event.inputs.mode || 'all') != 'light' }}
         env:
           OCR_FROM_SOURCE: "1"
+          CXXFLAGS: "-flax-vector-conversions"
         run: |
-          MODE="${{ github.event.inputs.mode || 'all' }}"
-          bash scripts/build-kylin-linux.sh "$MODE"
+          set -o pipefail
+          LIBCLANG_SO="$(find /usr/lib -name 'libclang*.so*' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$LIBCLANG_SO" ]; then
+            export LIBCLANG_PATH="$(dirname "$LIBCLANG_SO")"
+            echo "LIBCLANG_PATH=$LIBCLANG_PATH"
+          fi
+          if ! bash scripts/build-kylin-linux.sh ocr 2>&1 | tee /tmp/build-ocr.log; then
+            grep -E "error(\[|:)|panicked|fatal error|CMake Error|undefined reference|FAIL" /tmp/build-ocr.log | tail -n 15 | while IFS= read -r line; do
+              echo "::error::[ocr-err] $line"
+            done
+            tail -n 25 /tmp/build-ocr.log | while IFS= read -r line; do
+              echo "::error::[ocr-tail] $line"
+            done
+            exit 1
+          fi
 
       - name: Smoke test --self-check inside Ubuntu 20.04 arm64
         run: |
@@ -84,10 +110,12 @@ jobs:
           done
 
       - name: Upload offline artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: TicketChan-Kylin-V10-SP1-ARM64-Offline
           path: dist/*_kylin_arm64*_offline.tar.gz
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Attach to GitHub Release (on tag push)
