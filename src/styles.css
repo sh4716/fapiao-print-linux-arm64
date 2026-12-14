@@ -202,7 +202,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 .file-item.drop-target { position: relative; outline: 2px dashed var(--accent); z-index: 6; }
 .file-item.drop-target::after {
   content: '⇅ 松开即对调';
-  position: absolute; inset: 0; z-index: 11; border-radius: inherit;
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 11; border-radius: inherit;
   display: flex; align-items: center; justify-content: center;
   background: rgba(15, 23, 42, 0.65);
   font-size: 12px; font-weight: 700; color: #fff;
@@ -329,7 +329,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 #fileList.grid .card-seller .seller-badge, #fileList.grid .card-seller .ticket-badge, #fileList.grid .card-seller .nontax-badge, #fileList.grid .card-seller .toll-badge, #fileList.grid .card-seller .vat-badge { padding: 1px 4px; font-size: 9px; }
 #fileList.grid .card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-height: 0; overflow: hidden; }
 #fileList.grid .card-size { margin-left: auto; font-size: 9px; color: var(--text-muted); flex-shrink: 0; }
-#fileList.grid .placeholder-item .file-thumb { aspect-ratio: 3 / 2; }
+#fileList.grid .placeholder-item .file-thumb { min-height: 72px; aspect-ratio: 3 / 2; }
 #fileList.grid .dup-badge, #fileList.grid .copy-badge, #fileList.grid .amt-badge, #fileList.grid .amt-warn-badge { padding: 1px 4px; font-size: 9px; }
 
 .file-summary .amt-total { color: var(--success); font-weight: 700; font-size: 14px; }
@@ -346,7 +346,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 .ib:disabled { opacity: 0.6; cursor: not-allowed; }
 
 /* 拖入提示浮层 — 纯视觉（pointer-events:none），桌面版由 Rust Enter/Leave 驱动，浏览器版由 dragenter 计数驱动 */
-.drop-overlay { position: fixed; inset: 0; z-index: 9999; background: color-mix(in srgb, var(--accent) 8%, transparent); display: none; align-items: center; justify-content: center; pointer-events: none; }
+.drop-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 9999; background: rgba(37, 99, 235, 0.08); background: color-mix(in srgb, var(--accent) 8%, transparent); display: none; align-items: center; justify-content: center; pointer-events: none; }
 .drop-overlay.on { display: flex; }
 .drop-overlay-box { border: 2px dashed var(--accent); border-radius: 14px; padding: 26px 44px; text-align: center; font-size: 16px; font-weight: 600; color: var(--accent); background: var(--surface); box-shadow: 0 8px 30px rgba(0,0,0,0.18); display: flex; flex-direction: column; gap: 6px; }
 .drop-overlay-box small { font-size: 12px; font-weight: 400; color: var(--text-muted); }
@@ -564,14 +564,14 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
 .invoice-slot.drop-insert.drop-tail::after { content: '⇥ 移到末尾'; }
 .invoice-slot.selected::after,
 .invoice-slot.dragging::after {
-  content: ''; position: absolute; inset: 0;
+  content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0;
   border: 1px dashed rgba(0, 0, 0, 0.25);
   pointer-events: none; z-index: 10;
 }
 /* 对调落点：整槽遮罩 + 文字提示（声明在 selected/dragging::after 之后以覆盖其虚线框） */
 .invoice-slot.drop-target::after {
   content: '⇅ 松开即对调';
-  position: absolute; inset: 0; z-index: 11;
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 11;
   display: flex; align-items: center; justify-content: center;
   background: rgba(15, 23, 42, 0.65);
   font-size: 12px; font-weight: 700; color: #fff;
@@ -619,7 +619,7 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
 .hint { font-size: 11px; color: var(--text-muted); line-height: 1.4; margin-top: 6px; }
 
 /* ===== Modal ===== */
-.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 200; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(4px); animation: fadeIn 0.2s ease-out; }
+.modal-bg { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: rgba(0,0,0,0.5); z-index: 200; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(4px); animation: fadeIn 0.2s ease-out; }
 .modal-bg.hidden { display: none; animation: fadeOut 0.2s ease-out; }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes fadeOut { from { opacity: 1; } to { opacity: 0; } }
@@ -671,7 +671,7 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
 .print-confirm-modal .range-box input { width: 52px; text-align: center; font-size: 13px; padding: 5px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text-primary); }
 
 /* ===== Loading ===== */
-.loading { position: fixed; inset: 0; background: rgba(255,255,255,0.88); z-index: 300; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 15px; color: var(--accent); transition: opacity 0.2s; }
+.loading { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: rgba(255,255,255,0.88); z-index: 300; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 15px; color: var(--accent); transition: opacity 0.2s; }
 .loading.hidden { display: none; }
 .loading-body { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 160px; }
 .loading-progress { width: 100%; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
@@ -696,7 +696,7 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
 #fileList.batch-loading::after {
   content: '';
   position: absolute;
-  inset: 0;
+  top: 0; right: 0; bottom: 0; left: 0;
   background: rgba(0,0,0,0.03);
   z-index: 10;
   cursor: not-allowed;
@@ -713,7 +713,7 @@ html.dark #fileList.batch-loading::after {
 .file-item.loading-item .file-thumb::after {
   content: '';
   position: absolute;
-  inset: 0;
+  top: 0; right: 0; bottom: 0; left: 0;
   background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.5) 50%, transparent 100%);
   background-size: 200% 100%;
   animation: shimmer 1.5s ease-in-out infinite;

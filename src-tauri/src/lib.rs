@@ -2,6 +2,8 @@ pub mod core_commands;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod linux_print;
+#[cfg(unix)]
+pub mod linux_webview;
 pub mod pdf_engine;
 pub mod pdfium_print;
 #[cfg(feature = "standalone")]

@@ -53,9 +53,36 @@ struct ServerEvent {
 
 pub struct ServerConfig {
     pub bind_addr: String,
-    pub port: u16,
+    /// `None` 表示优先绑定固定端口区间 18960..=18970（保障重启后 localStorage 偏好设置持久化），
+    /// 全部被占用时回退系统随机端口 0；`Some(p)` 表示显式绑定端口 p（`Some(0)` 强制随机端口）。
+    pub port: Option<u16>,
     pub auto_exit_on_close: bool,
     pub open_browser: bool,
+}
+
+pub struct RunningServer {
+    pub launch_url: String,
+    pub local_addr: SocketAddr,
+    pub shutdown_notify: Arc<Notify>,
+    sse_watchdog_enabled: Arc<AtomicBool>,
+    server_handle: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl RunningServer {
+    pub fn set_sse_watchdog(&self, enabled: bool) {
+        self.sse_watchdog_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn trigger_shutdown(&self) {
+        pdf_engine::SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+    }
+
+    pub async fn wait(self) -> Result<(), String> {
+        self.server_handle
+            .await
+            .map_err(|e| format!("服务后台任务异常退出: {}", e))?
+    }
 }
 
 struct AppState {
@@ -66,7 +93,7 @@ struct AppState {
     active_sse: AtomicUsize,
     ever_connected: AtomicBool,
     shutdown_notify: Arc<Notify>,
-    auto_exit_on_close: bool,
+    sse_watchdog_enabled: Arc<AtomicBool>,
 }
 
 /// 生成不可预测的 32 位十六进制会话 Token（防局域网/跨标签页 CSRF）
@@ -393,6 +420,8 @@ async fn handle_shutdown(
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     pdf_engine::SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    #[cfg(unix)]
+    crate::linux_webview::request_quit();
     state.shutdown_notify.notify_waiters();
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -966,6 +995,18 @@ async fn handle_dialog_open(
                     extensions: f.extensions,
                 })
                 .collect();
+            if crate::linux_webview::is_gtk_window_active() {
+                match crate::linux_webview::gtk_open_dialog(
+                    title.as_deref(),
+                    multiple,
+                    directory,
+                    &lf,
+                ) {
+                    Ok(v) => return Ok(v),
+                    Err(e) if e != "NO_NATIVE_DIALOG" => return Err(e),
+                    Err(_) => {}
+                }
+            }
             crate::linux_print::native_open_dialog(title.as_deref(), multiple, directory, &lf)
         })
         .await
@@ -1005,6 +1046,17 @@ async fn handle_dialog_save(
                     extensions: f.extensions,
                 })
                 .collect();
+            if crate::linux_webview::is_gtk_window_active() {
+                match crate::linux_webview::gtk_save_dialog(
+                    title.as_deref(),
+                    default_path.as_deref(),
+                    &lf,
+                ) {
+                    Ok(v) => return Ok(v),
+                    Err(e) if e != "NO_NATIVE_DIALOG" => return Err(e),
+                    Err(_) => {}
+                }
+            }
             crate::linux_print::native_save_dialog(title.as_deref(), default_path.as_deref(), &lf)
         })
         .await
@@ -1023,8 +1075,31 @@ async fn handle_dialog_save(
     }
 }
 
-/// 启动离线独立桌面服务
-pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
+async fn bind_preferred_listener(
+    bind_addr: &str,
+    requested_port: Option<u16>,
+) -> Result<tokio::net::TcpListener, String> {
+    if let Some(p) = requested_port {
+        let addr = format!("{}:{}", bind_addr, p);
+        return tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| format!("绑定本地监听地址 {} 失败: {}", addr, e));
+    }
+    // 优先尝试固定端口段（确保浏览器 / WebKit2GTK 重启后同源 localStorage 偏好设置不丢失）
+    for p in 18960u16..=18970u16 {
+        let addr = format!("{}:{}", bind_addr, p);
+        if let Ok(l) = tokio::net::TcpListener::bind(&addr).await {
+            return Ok(l);
+        }
+    }
+    let fallback = format!("{}:0", bind_addr);
+    tokio::net::TcpListener::bind(&fallback)
+        .await
+        .map_err(|e| format!("绑定本地监听地址 {} 失败: {}", fallback, e))
+}
+
+/// 启动离线独立桌面后台服务，返回可控制的 `RunningServer`（用于与主线程 GTK3 原生窗口协同）
+pub async fn start_server(cfg: ServerConfig) -> Result<RunningServer, String> {
     let token = generate_session_token();
     let (event_tx, _) = broadcast::channel::<ServerEvent>(256);
     let session_dir = std::env::temp_dir().join(format!("ticketchan_session_{}", std::process::id()));
@@ -1032,6 +1107,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let _ = std::fs::create_dir_all(session_dir.join("exports"));
 
     let shutdown_notify = Arc::new(Notify::new());
+    let sse_watchdog_enabled = Arc::new(AtomicBool::new(cfg.auto_exit_on_close));
     let state = Arc::new(AppState {
         token: token.clone(),
         event_tx,
@@ -1040,7 +1116,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
         active_sse: AtomicUsize::new(0),
         ever_connected: AtomicBool::new(false),
         shutdown_notify: Arc::clone(&shutdown_notify),
-        auto_exit_on_close: cfg.auto_exit_on_close,
+        sse_watchdog_enabled: Arc::clone(&sse_watchdog_enabled),
     });
 
     let app = Router::new()
@@ -1062,10 +1138,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .with_state(Arc::clone(&state));
 
-    let bind_str = format!("{}:{}", cfg.bind_addr, cfg.port);
-    let listener = tokio::net::TcpListener::bind(&bind_str)
-        .await
-        .map_err(|e| format!("绑定本地监听地址 {} 失败: {}", bind_str, e))?;
+    let listener = bind_preferred_listener(&cfg.bind_addr, cfg.port).await?;
     let local_addr: SocketAddr = listener
         .local_addr()
         .map_err(|e| format!("获取监听端口失败: {}", e))?;
@@ -1086,11 +1159,58 @@ pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
     );
     println!("本地访问地址: {}", launch_url);
 
-    // 启动桌面浏览器独立应用窗口
+    // 浏览器窗口关闭自动退出监控（4 秒宽限期，确保 F5 刷新页面不误退出）
+    let wd_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut idle_secs = 0u32;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !wd_state.sse_watchdog_enabled.load(Ordering::SeqCst) {
+                idle_secs = 0;
+                continue;
+            }
+            if wd_state.ever_connected.load(Ordering::SeqCst)
+                && wd_state.active_sse.load(Ordering::SeqCst) == 0
+            {
+                idle_secs += 1;
+                if idle_secs >= 4 {
+                    pdf_engine::SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                    wd_state.shutdown_notify.notify_waiters();
+                    break;
+                }
+            } else {
+                idle_secs = 0;
+            }
+        }
+    });
+
+    // Ctrl+C 优雅退出（同时通知原生 GTK 窗口关闭）
+    let ctrlc_notify = Arc::clone(&shutdown_notify);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        pdf_engine::SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        crate::linux_webview::request_quit();
+        ctrlc_notify.notify_waiters();
+    });
+
+    let serve_shutdown = Arc::clone(&shutdown_notify);
+    let server_handle = tokio::spawn(async move {
+        let res = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                serve_shutdown.notified().await;
+            })
+            .await
+            .map_err(|e| format!("本地服务运行异常: {}", e));
+        // 清理本会话临时上传/导出文件
+        let _ = std::fs::remove_dir_all(&session_dir);
+        res
+    });
+
     if cfg.open_browser {
         #[cfg(unix)]
         match crate::linux_print::launch_desktop_browser(&launch_url) {
-            Ok(browser) => println!("已拉起桌面窗口: {}", browser),
+            Ok(browser) => println!("已拉起桌面浏览器窗口: {}", browser),
             Err(e) => eprintln!("提示: {}（请手动复制上方地址到浏览器打开）", e),
         }
         #[cfg(target_os = "windows")]
@@ -1099,45 +1219,17 @@ pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
         }
     }
 
-    // 窗口关闭自动退出监控（4 秒宽限期，确保 F5 刷新页面不误退出）
-    if state.auto_exit_on_close {
-        let wd_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let mut idle_secs = 0u32;
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if wd_state.ever_connected.load(Ordering::SeqCst)
-                    && wd_state.active_sse.load(Ordering::SeqCst) == 0
-                {
-                    idle_secs += 1;
-                    if idle_secs >= 4 {
-                        pdf_engine::SHUTTING_DOWN.store(true, Ordering::SeqCst);
-                        wd_state.shutdown_notify.notify_waiters();
-                        break;
-                    }
-                } else {
-                    idle_secs = 0;
-                }
-            }
-        });
-    }
+    Ok(RunningServer {
+        launch_url,
+        local_addr,
+        shutdown_notify,
+        sse_watchdog_enabled,
+        server_handle,
+    })
+}
 
-    // Ctrl+C 优雅退出
-    let ctrlc_notify = Arc::clone(&shutdown_notify);
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        pdf_engine::SHUTTING_DOWN.store(true, Ordering::SeqCst);
-        ctrlc_notify.notify_waiters();
-    });
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_notify.notified().await;
-        })
-        .await
-        .map_err(|e| format!("本地服务运行异常: {}", e))?;
-
-    // 清理本会话临时上传/导出文件
-    let _ = std::fs::remove_dir_all(&session_dir);
-    Ok(())
+/// 启动离线独立桌面服务并阻塞等待退出（浏览器模式或无头服务模式）
+pub async fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    let server = start_server(cfg).await?;
+    server.wait().await
 }

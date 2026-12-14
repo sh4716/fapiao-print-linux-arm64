@@ -9,6 +9,26 @@
 (function () {
   if (window.__TAURI_INTERNALS__) return;
 
+  // 老旧 WebKitGTK（如 UOS 1043 的 WebKit 2.24/2.26）基础方法兜底
+  if (!Array.prototype.flat) {
+    Array.prototype.flat = function (depth) {
+      var d = depth === undefined ? 1 : Number(depth);
+      var out = [];
+      (function flatten(arr, cur) {
+        for (var i = 0; i < arr.length; i++) {
+          if (Array.isArray(arr[i]) && cur > 0) flatten(arr[i], cur - 1);
+          else out.push(arr[i]);
+        }
+      })(this, d);
+      return out;
+    };
+  }
+  if (!Array.prototype.flatMap) {
+    Array.prototype.flatMap = function (fn, thisArg) {
+      return this.map(fn, thisArg).flat(1);
+    };
+  }
+
   var TOKEN = window.__TICKETCHAN_TOKEN__ || '';
   if (TOKEN) {
     try { sessionStorage.setItem('ticketchan_session_token', TOKEN); } catch (e) {}

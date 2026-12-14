@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-银河麒麟 V10 SP1 (飞腾 D3000 / aarch64) ELF 二进制兼容性校验工具（纯 Python 零依赖，Win/Linux 通用）。
+国产 Linux 桌面（统信 UOS V20 1043–1070 / 银河麒麟 V10 SP1 & V11 / OpenKylin / 通用 Linux）
+ELF 二进制兼容性校验工具（纯 Python 零依赖，Win/Linux 通用）。
 
 校验内容：
-1. ELF64 架构必须为 AArch64 (EM_AARCH64 = 183)（可通过 --arch 覆盖）
-2. 禁止依赖任何在麒麟 V10 SP1 内网缺失或不兼容的外部 GUI/TLS 库：
+1. ELF64 架构匹配目标架构（aarch64 / x86_64 / loongarch64）
+2. 禁止在 DT_NEEDED 中硬链接任何在国产内网缺失或跨版本冲突的外部 GUI/TLS 库：
    libwebkit2gtk / libsoup / libgtk / libssl / libcrypto / libjavascriptcoregtk
-3. 解析 .gnu.version_r (SHT_GNU_verneed)，验证：
-   - 所有 GLIBC_x.y 符号版本 <= 2.31（银河麒麟 V10 SP1 基线）
-   - 所有 GLIBCXX_x.y.z 符号版本 <= 3.4.28（银河麒麟 V10 SP1 GCC 9.3 基线）
+   （注：原生桌面窗口通过运行时 dlopen 动态适配 4.1/4.0，不进入 DT_NEEDED）
+3. 解析 .gnu.version_r (SHT_GNU_verneed)，默认验证：
+   - 所有 GLIBC_x.y 符号版本 <= 2.28（Debian 10 / UOS 1043–1070 基线，向下全覆盖麒麟 V10 SP1 2.31 及更新系统）
+   - 所有 GLIBCXX_x.y.z 符号版本 <= 3.4.25（GCC 8.3 基线，兼容 UOS 1043–1070 与麒麟 V10 SP1 3.4.28 及更新系统）
 """
 
 import argparse
@@ -125,11 +127,11 @@ def inspect_elf(path: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="校验 ELF 与银河麒麟 V10 SP1 兼容性")
+    parser = argparse.ArgumentParser(description="校验 ELF 与国产 Linux (UOS 1043–1070 / 银河麒麟 V10–V11) 兼容性")
     parser.add_argument("binary", type=Path, help="目标 ELF 文件路径（可执行文件或 .so）")
-    parser.add_argument("--arch", default="aarch64", help="期望架构（默认 aarch64）")
-    parser.add_argument("--max-glibc", default="2.31", help="允许最高 GLIBC 版本（默认 2.31）")
-    parser.add_argument("--max-glibcxx", default="3.4.28", help="允许最高 GLIBCXX 版本（默认 3.4.28）")
+    parser.add_argument("--arch", default="aarch64", help="期望架构（默认 aarch64，可选 x86_64）")
+    parser.add_argument("--max-glibc", default="2.28", help="允许最高 GLIBC 版本（默认 2.28，覆盖 UOS 1043+ 与麒麟 V10+）")
+    parser.add_argument("--max-glibcxx", default="3.4.25", help="允许最高 GLIBCXX 版本（默认 3.4.25，覆盖 UOS 1043+ GCC 8.3 与麒麟 V10+）")
     args = parser.parse_args()
 
     info = inspect_elf(args.binary)
@@ -144,7 +146,7 @@ def main():
     for lib in info["needed"]:
         for bad in FORBIDDEN_LIB_PREFIXES:
             if lib.startswith(bad):
-                errors.append(f"包含禁止的外部系统库依赖: {lib}")
+                errors.append(f"包含禁止的硬链接外部系统库依赖: {lib}")
 
     max_glibc = parse_ver(args.max_glibc)
     max_glibcxx = parse_ver(args.max_glibcxx)
@@ -159,14 +161,14 @@ def main():
                 if highest_glibc is None or pv > highest_glibc:
                     highest_glibc = pv
                 if pv > max_glibc:
-                    errors.append(f"GLIBC 版本过高: {v}（来自 {lib}，麒麟 V10 SP1 上限 GLIBC_{args.max_glibc}）")
+                    errors.append(f"GLIBC 版本过高: {v}（来自 {lib}，上限 GLIBC_{args.max_glibc}）")
             m2 = re.match(r"^GLIBCXX_(\d+(?:\.\d+)+)$", v)
             if m2:
                 pv = parse_ver(m2.group(1))
                 if highest_glibcxx is None or pv > highest_glibcxx:
                     highest_glibcxx = pv
                 if pv > max_glibcxx:
-                    errors.append(f"GLIBCXX 版本过高: {v}（来自 {lib}，麒麟 V10 SP1 上限 GLIBCXX_{args.max_glibcxx}）")
+                    errors.append(f"GLIBCXX 版本过高: {v}（来自 {lib}，上限 GLIBCXX_{args.max_glibcxx}）")
 
     if highest_glibc:
         print(f"最高 GLIBC 符号:   GLIBC_{'.'.join(map(str, highest_glibc))} (上限 GLIBC_{args.max_glibc})")
@@ -179,7 +181,7 @@ def main():
             print(f"  - {e}")
         sys.exit(1)
 
-    print("[PASS] 银河麒麟 V10 SP1 (飞腾 ARM64) 二进制 ABI 兼容性校验通过！")
+    print(f"[PASS] 国产 Linux ({info['arch']}, glibc <= {args.max_glibc}, GLIBCXX <= {args.max_glibcxx}) 二进制 ABI 兼容性校验通过！")
 
 
 if __name__ == "__main__":
