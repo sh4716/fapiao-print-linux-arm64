@@ -80,7 +80,7 @@ if [ ! -f "$PDFIUM_SO" ]; then
   TMP_PDF="$CACHE_DIR/pdfium_extract_${ARCH_LABEL}"
   rm -rf "$TMP_PDF" && mkdir -p "$TMP_PDF"
   tar -xzf "$TGZ" -C "$TMP_PDF"
-  FOUND_SO="$(find "$TMP_PDF" -name 'libpdfium.so' | head -n 1)"
+  FOUND_SO="$(find "$TMP_PDF" -name 'libpdfium.so' | sed -n '1p')"
   if [ -z "$FOUND_SO" ]; then
     echo "❌ 未能在压缩包中找到 libpdfium.so"
     exit 1

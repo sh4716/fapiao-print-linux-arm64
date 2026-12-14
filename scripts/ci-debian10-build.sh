@@ -41,9 +41,9 @@ for attempt in 1 2 3; do
 done
 
 echo "=== 工具链基线验证 ==="
-ldd --version | head -n 1
-g++ --version | head -n 1
-cmake --version | head -n 1
+ldd --version | sed -n '1p'
+g++ --version | sed -n '1p'
+cmake --version | sed -n '1p'
 
 echo "=== 2. 安装 Rust stable 工具链 ==="
 export CARGO_HOME=/cargo
@@ -64,7 +64,7 @@ if [ "$(uname -m)" = "aarch64" ]; then
 fi
 
 # 显式定位 libclang-13（供 ocr-rs/bindgen 0.69.5 使用，不链接进最终产物）
-LIBCLANG_SO="$(find /usr/lib -name 'libclang*.so*' 2>/dev/null | grep -E 'llvm-13|clang-13|libclang-13' | head -n 1 || find /usr/lib -name 'libclang*.so*' 2>/dev/null | head -n 1 || true)"
+LIBCLANG_SO="$(find /usr/lib -name 'libclang*.so*' 2>/dev/null | grep -E 'llvm-13|clang-13|libclang-13' | sed -n '1p' || find /usr/lib -name 'libclang*.so*' 2>/dev/null | sed -n '1p' || true)"
 if [ -n "$LIBCLANG_SO" ]; then
   export LIBCLANG_PATH="$(dirname "$LIBCLANG_SO")"
   echo "LIBCLANG_PATH=$LIBCLANG_PATH ($LIBCLANG_SO)"
@@ -86,7 +86,7 @@ for pkg in /work/dist/*_linux_${TARGET_ARCH_LABEL}*_offline.tar.gz; do
   echo "--- 测试离线包: $pkg ---"
   rm -rf /tmp/linux-smoke/*
   tar -xzf "$pkg" -C /tmp/linux-smoke
-  APP_DIR="$(find /tmp/linux-smoke -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+  APP_DIR="$(find /tmp/linux-smoke -maxdepth 1 -mindepth 1 -type d | sed -n '1p')"
   "$APP_DIR/启动发票酱.sh" --self-check
 done
 

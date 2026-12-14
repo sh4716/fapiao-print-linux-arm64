@@ -88,11 +88,8 @@ jobs:
             -v "$HOME/.ticketchan-cargo:/cargo" \
             debian:10 \
             bash /work/scripts/ci-debian10-build.sh 2>&1 | tee /tmp/ci-build.log; then
-            (grep -E "error(\[|:)|panicked|fatal error|CMake Error|undefined reference|FAIL|E: " /tmp/ci-build.log || true) | tail -n 15 | while IFS= read -r line; do
-              echo "::error::[${TARGET_ARCH_LABEL}-err] $line"
-            done
-            tail -n 25 /tmp/ci-build.log | while IFS= read -r line; do
-              echo "::error::[${TARGET_ARCH_LABEL}-tail] $line"
+            tail -n 8 /tmp/ci-build.log | while IFS= read -r line; do
+              echo "::error::[${TARGET_ARCH_LABEL}] $line"
             done
             exit 1
           fi
