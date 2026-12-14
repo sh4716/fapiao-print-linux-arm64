@@ -317,15 +317,18 @@ async function doPrint() {
   } else if (printMode === 'pdfium') {
     await doPdfiumPrint(files, s);
   } else if (printMode === 'pdf') {
-    // PDF 阅读器模式通过 ShellExecute printto 委托系统默认 PDF 阅读器打印,
-    // Edge/Chrome 内置查看器不支持 printto 指定打印机,会 fallback 到 print 动词使用系统默认打印机。
-    // 当用户选了具体打印机时提示,引导改用 PDFium 静默打印。
     if (s.printerName) {
-      toast('PDF阅读器模式可能无法切换打印机,建议改用「静默打印(PDFium)」');
+      toast(typeof isLinuxPlatform === 'function' && isLinuxPlatform()
+        ? 'PDF阅读器模式由阅读器控制打印机，建议改用「静默打印（CUPS 直打）」'
+        : 'PDF阅读器模式可能无法切换打印机,建议改用「静默打印(PDFium)」');
     }
     await doPdfReaderPrint(files, s);
   } else {
-    await doSumatraPrint(files, s);
+    if (typeof isLinuxPlatform === 'function' && isLinuxPlatform()) {
+      await doPdfiumPrint(files, s);
+    } else {
+      await doSumatraPrint(files, s);
+    }
   }
 }
 
@@ -364,9 +367,11 @@ function showPrintConfirm(files, s) {
     return '<div class="modal-row compact' + (cls ? ' ' + cls : '') + '"><span class="modal-lbl">' + lbl + '</span><span class="modal-val">' + val + '</span></div>';
   };
 
+  var isLinux = typeof isLinuxPlatform === 'function' && isLinuxPlatform();
   var engineSelect = '<select id="confirmPrintEngine" style="padding:1px 4px;border-radius:4px;border:1px solid var(--border);background:var(--surface);color:var(--text-primary);font-size:12px">'
-    + '<option value="pdfium">PDFium（推荐）</option>'
-    + '<option value="sumatra">SumatraPDF（备用）</option>'
+    + (isLinux
+      ? '<option value="pdfium">CUPS 原生打印（推荐）</option><option value="pdf">系统 PDF 阅读器</option>'
+      : '<option value="pdfium">PDFium（推荐）</option><option value="sumatra">SumatraPDF（备用）</option>')
     + '</select>';
 
   var html = row('打印机', escHtml(printerName))
@@ -394,6 +399,8 @@ async function confirmPrint() {
 
   if (engine === 'pdfium') {
     await doPdfiumPrint(files, s);
+  } else if (engine === 'pdf') {
+    await doPdfReaderPrint(files, s);
   } else {
     await doSumatraPrint(files, s);
   }
@@ -444,7 +451,7 @@ async function doSumatraPrint(files, s) {
     if (isTauri && invoke) {
       document.getElementById('loadingText').textContent = '正在生成PDF，请稍候...';
       var tempDir = await invoke('get_temp_dir');
-      var outputPath = tempDir + '\\ticketchan_print_output.pdf';
+      var outputPath = joinPath(tempDir, 'ticketchan_print_output.pdf');
       var result = await invoke('generate_pdf_from_layout', {
         request: currentRequest,
         outputPath: outputPath,
@@ -500,7 +507,8 @@ async function doSumatraPrint(files, s) {
 }
 
 async function doPdfiumPrint(files, s) {
-  if (isTauri && invoke) {
+  var isLinux = typeof isLinuxPlatform === 'function' && isLinuxPlatform();
+  if (!isLinux && isTauri && invoke) {
     try {
       var available = await invoke('check_pdfium_available');
       if (!available) {
@@ -512,10 +520,11 @@ async function doPdfiumPrint(files, s) {
     }
   }
 
+  var engineLabel = isLinux ? 'CUPS' : 'PDFium';
   var currentRequest = buildLayoutRequest(files, s, null, { forPrint: true });
   if (canUseCachedPdf(currentRequest) && isTauri && invoke) {
     try {
-      showLoading('正在使用缓存PDF打印（PDFium）...');
+      showLoading('正在使用缓存PDF打印（' + engineLabel + '）...');
       var unlisten0 = await listenPdfProgress();
       var cacheResult = await invoke('pdfium_print_pdf', {
         pdfPath: _lastPdfPath,
@@ -534,20 +543,20 @@ async function doPdfiumPrint(files, s) {
         markFilesAsPrinted(files);
         return;
       }
-      console.warn('Cached PDF PDFium print failed, regenerating:', cacheResult.message);
+      console.warn('Cached PDF print failed, regenerating:', cacheResult.message);
     } catch(e) {
       hideLoading();
-      console.warn('Cached PDF PDFium print failed, regenerating:', e);
+      console.warn('Cached PDF print failed, regenerating:', e);
     }
   }
 
-  showLoading('正在准备静默打印（PDFium）...');
+  showLoading('正在准备静默打印（' + engineLabel + '）...');
   var unlisten = await listenPdfProgress();
   try {
     var layoutReq = currentRequest;
 
     if (isTauri && invoke) {
-      document.getElementById('loadingText').textContent = '正在生成PDF并渲染...';
+      document.getElementById('loadingText').textContent = isLinux ? '正在生成PDF并提交到系统打印队列...' : '正在生成PDF并渲染...';
       var result = await invoke('pdfium_vector_print', {
         request: layoutReq,
         printerName: s.printerName || null,
@@ -561,6 +570,8 @@ async function doPdfiumPrint(files, s) {
         if (result.pdfPath) updatePdfCache(currentRequest, result.pdfPath);
         toast('\uD83D\uDCA8 ' + result.message);
         markFilesAsPrinted(files);
+      } else if (isLinux) {
+        toast('打印失败：' + result.message);
       } else {
         console.warn('PDFium print failed, falling back to SumatraPDF:', result.message);
         toast('PDFium打印失败，尝试使用 SumatraPDF...');
@@ -574,10 +585,14 @@ async function doPdfiumPrint(files, s) {
   } catch (err) {
     if (unlisten) unlisten();
     hideLoading();
-    console.error('PDFium vector print error:', err);
-    console.warn('PDFium print failed, falling back to SumatraPDF');
-    toast('PDFium打印失败，尝试使用 SumatraPDF...');
-    await doSumatraPrint(files, s);
+    console.error(engineLabel + ' print error:', err);
+    if (isLinux) {
+      toast('打印出错：' + String(err));
+    } else {
+      console.warn('PDFium print failed, falling back to SumatraPDF');
+      toast('PDFium打印失败，尝试使用 SumatraPDF...');
+      await doSumatraPrint(files, s);
+    }
   }
 }
 
@@ -611,7 +626,7 @@ async function doPdfReaderPrint(files, s) {
     if (isTauri && invoke) {
       document.getElementById('loadingText').textContent = '正在生成PDF，请稍候...';
       var tempDir = await invoke('get_temp_dir');
-      var outputPath = tempDir + '\\ticketchan_print_output.pdf';
+      var outputPath = joinPath(tempDir, 'ticketchan_print_output.pdf');
       var result = await invoke('generate_pdf_from_layout', {
         request: layoutReq,
         outputPath: outputPath,
@@ -742,7 +757,7 @@ async function doSavePdf(fromPage, toPage) {
         } catch(e) { /* ignore, fallback to dialog */ }
       }
       if (savedDir && dirExists) {
-        savePath = savedDir + (savedDir.endsWith('\\') || savedDir.endsWith('/') ? '' : '\\') + defaultName;
+        savePath = joinPath(savedDir, defaultName);
       } else {
         if (savedDir && !dirExists) {
           console.warn('Saved directory no longer exists, clearing:', savedDir);
@@ -756,7 +771,7 @@ async function doSavePdf(fromPage, toPage) {
         savePath = await invoke('plugin:dialog|save', {
           options: {
             title: '保存发票PDF',
-            defaultPath: defaultDir ? (defaultDir + (defaultDir.endsWith('\\') || defaultDir.endsWith('/') ? '' : '\\') + defaultName) : defaultName,
+            defaultPath: defaultDir ? joinPath(defaultDir, defaultName) : defaultName,
             filters: [{ name: 'PDF文件', extensions: ['pdf'] }]
           }
         });
@@ -814,7 +829,7 @@ async function doSavePdf(fromPage, toPage) {
       document.getElementById('loadingText').textContent = '正在生成PDF...';
       // 先在临时目录生成，作为缓存
       var tempDir = await invoke('get_temp_dir');
-      var tempPath = tempDir + '\\ticketchan_print_output.pdf';
+      var tempPath = joinPath(tempDir, 'ticketchan_print_output.pdf');
       var result = await invoke('generate_pdf_from_layout', {
         request: layoutReq,
         outputPath: tempPath,

@@ -531,12 +531,12 @@ fn build_svg_text_line(
     // 用包含匹配替代精确匹配，兼容 仿宋_GB2312/楷体_GBK 等变体；未知字一律用 monospace 兜底，
     // 避免 SVG 输出裸字体名导致 Canvas 回退到不可控的比例字体（数字/汉字挤字）。
     let font_family = match font_base.as_str() {
-        _ if font_base.contains("楷") || font_base.contains("Kai") => "楷体, KaiTi, STKaiti, serif".to_string(),
-        _ if font_base.contains("黑") || font_base.contains("Hei") => "黑体, SimHei, STHeiti, sans-serif".to_string(),
-        _ if font_base.contains("仿宋") || font_base.contains("Fang") => "仿宋, FangSong, STFangsong, serif".to_string(),
-        _ if font_base.contains("宋") || font_base.contains("Sun") || font_base.contains("Song") => "宋体, SimSun, STSong, serif".to_string(),
-        _ if font_base.contains("Courier") => "'Courier New', Courier, monospace".to_string(),
-        _ if font_base.contains("Times") => "'Times New Roman', Times, serif".to_string(),
+        _ if font_base.contains("楷") || font_base.contains("Kai") => "楷体, KaiTi, STKaiti, 'AR PL UKai CN', 'FZKai-Z03', 'Noto Serif CJK SC', serif".to_string(),
+        _ if font_base.contains("黑") || font_base.contains("Hei") => "黑体, SimHei, STHeiti, 'FZHei-B01', 'WenQuanYi Zen Hei', 'Noto Sans CJK SC', sans-serif".to_string(),
+        _ if font_base.contains("仿宋") || font_base.contains("Fang") => "仿宋, FangSong, STFangsong, 'FZFangSong-Z02', 'AR PL UMing CN', 'Noto Serif CJK SC', serif".to_string(),
+        _ if font_base.contains("宋") || font_base.contains("Sun") || font_base.contains("Song") => "宋体, SimSun, STSong, 'FZShuSong-Z01', 'AR PL UMing CN', 'Noto Serif CJK SC', serif".to_string(),
+        _ if font_base.contains("Courier") => "'Courier New', Courier, 'Liberation Mono', monospace".to_string(),
+        _ if font_base.contains("Times") => "'Times New Roman', Times, 'Liberation Serif', serif".to_string(),
         other => format!("'{}', monospace", other),
     };
 

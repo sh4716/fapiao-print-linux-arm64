@@ -8,21 +8,39 @@ edition = "2021"
 rust-version = "1.77.2"
 
 [features]
-default = []
-ocr = ["ocr-rs"]
+default = ["tauri-app", "online-updater"]
+tauri-app = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-log", "dep:tauri-build"]
+standalone = ["dep:tokio", "dep:axum", "dep:tokio-stream", "dep:futures-util"]
+online-updater = ["dep:ureq"]
+ocr = ["dep:ocr-rs"]
+ocr-from-source = ["ocr", "ocr-rs/build-mnn-from-source"]
 
 [lib]
 name = "app_lib"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "ticketchan"
+path = "src/main.rs"
+required-features = ["tauri-app"]
+
+[[bin]]
+name = "ticketchan-kylin"
+path = "src/standalone_main.rs"
+required-features = ["standalone"]
+
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 cc = "1"
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-log = "2"
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-log = { version = "2", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"], optional = true }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "query"], optional = true }
+tokio-stream = { version = "0.1", features = ["sync"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
@@ -41,7 +59,7 @@ flate2 = "1.1.9"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
-ureq = { version = "2", default-features = false, features = ["native-tls", "gzip", "proxy-from-env"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "gzip", "proxy-from-env"], optional = true }
 libloading = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]

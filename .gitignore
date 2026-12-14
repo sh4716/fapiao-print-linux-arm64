@@ -37,6 +37,8 @@ desktop.ini
 screenshot_*.png
 
 dist/
+.kylin-build-cache/
+__pycache__/
 .claude/
 .trae/
 .trae-html-share-packages/

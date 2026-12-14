@@ -10,6 +10,64 @@ var hasOcr  = false; // Set to true at startup if OCR feature is available
 var _ocrBuildFeature = null; // Rust get_config 的编译期 OCR 标识，自更新选产物时优先使用
 var APP_VERSION = ''; // Filled at startup from Rust get_app_version()
 var _winrtPdfAvailable = true; // Set to false at startup if WinRT PDF component is missing
+var _appPlatform = 'windows'; // 'windows' | 'linux' | 'macos'
+var _appArch = '';
+var _appOsName = '';
+var _offlineMode = !!(isTauri && window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.isStandaloneBridge);
+var _pathSep = '\\';
+
+function isLinuxPlatform() {
+  return _appPlatform === 'linux';
+}
+
+function joinPath(dir, name) {
+  if (!dir) return name;
+  if (dir.endsWith('\\') || dir.endsWith('/')) return dir + name;
+  var sep = (dir.indexOf('/') >= 0 && dir.indexOf('\\') < 0) ? '/' : _pathSep;
+  return dir + sep + name;
+}
+
+function applyPlatformUI() {
+  if (isLinuxPlatform()) {
+    var pmSel = document.getElementById('printMode');
+    if (pmSel) {
+      pmSel.title = '默认通过系统 CUPS 服务静默打印（支持指定打印机、双面、份数、黑白）；也可由系统 PDF 阅读器打开手动打印';
+      var optPdfium = pmSel.querySelector('option[value="pdfium"]');
+      if (optPdfium) optPdfium.textContent = '静默打印（CUPS 直打）';
+      var optPdf = pmSel.querySelector('option[value="pdf"]');
+      if (optPdf) optPdf.textContent = '系统 PDF 阅读器';
+      var optDirect = pmSel.querySelector('option[value="direct"]');
+      if (optDirect) optDirect.style.display = 'none';
+      if (pmSel.value === 'direct') pmSel.value = 'pdfium';
+    }
+    var compatBtn = document.getElementById('toggleCompatFlat');
+    if (compatBtn) {
+      compatBtn.title = '整页转 300dpi 位图打印 / 保存，老旧或国产打印机不再丢字丢章（清晰度略降、文件变大）';
+    }
+  }
+  if (_offlineMode) {
+    var updateWrap = document.getElementById('prefsOnlineUpdateWrap');
+    if (updateWrap) updateWrap.style.display = 'none';
+    var offlineNotice = document.getElementById('prefsOfflineNotice');
+    if (offlineNotice) {
+      offlineNotice.style.display = '';
+      var envParts = [];
+      if (_appOsName) envParts.push(_appOsName);
+      else if (_appPlatform) envParts.push(_appPlatform);
+      if (_appArch) envParts.push(_appArch);
+      offlineNotice.textContent = '离线内网运行模式（零外网连接）' + (envParts.length ? ' · ' + envParts.join(' / ') : '');
+    }
+    var badge = document.getElementById('prefsChannelBadge');
+    if (badge) badge.textContent = '离线版';
+    var stVer = document.getElementById('stVersion');
+    if (stVer && APP_VERSION) {
+      stVer.textContent = 'v' + APP_VERSION + ' 离线版';
+      stVer.style.cursor = 'default';
+      stVer.title = '国产化离线运行模式（无外部网络请求）';
+      stVer.onclick = null;
+    }
+  }
+}
 
 // =====================================================
 // Constants
@@ -431,19 +489,32 @@ function showPdfiumMissing(reason) {
   var div = document.createElement('div');
   div.id = 'pdfiumModal';
   div.className = 'modal-bg';
-  div.innerHTML = '<div class="modal" onclick="event.stopPropagation()">' +
-    '<div class="modal-title">需要下载 PDF 渲染组件</div>' +
-    '<div class="modal-body" style="padding:8px 0;font-size:13px;line-height:1.6;color:var(--text-secondary)">' +
-    reasonHtml +
-    'PDFium 是 Chromium 内核的 PDF 渲染引擎，用于加载和预览 PDF 发票。<br>' +
-    '<span style="font-size:12px;color:var(--text-muted)">下载后自动生效，无需重启。也可手动将 pdfium.dll 放到程序目录下的 tools 文件夹</span></div>' +
-    '<div class="modal-actions" style="flex-direction:column;gap:8px">' +
-    '<button class="btn btn-primary" style="width:100%" onclick="downloadPdfiumDll()">自动下载（约 7MB）</button>' +
-    '<button class="btn btn-sm" style="width:100%" onclick="openExternal(\'https://github.com/bblanchon/pdfium-binaries/releases\')">手动下载（GitHub Releases）</button>' +
-    '</div>' +
-    '<div class="modal-actions" style="margin-top:8px;justify-content:flex-end">' +
-    '<button class="btn btn-sm" onclick="document.getElementById(\'pdfiumModal\').classList.add(\'hidden\')">取消</button>' +
-    '</div></div></div>';
+  if (_offlineMode || isLinuxPlatform()) {
+    var libFile = isLinuxPlatform() ? 'tools/libpdfium.so' : 'tools/pdfium.dll';
+    div.innerHTML = '<div class="modal" onclick="event.stopPropagation()">' +
+      '<div class="modal-title">缺少离线 PDF 渲染组件</div>' +
+      '<div class="modal-body" style="padding:8px 0;font-size:13px;line-height:1.6;color:var(--text-secondary)">' +
+      reasonHtml +
+      '离线运行需要程序同级目录中的 <code>' + escHtml(libFile) + '</code>。<br>' +
+      '<span style="font-size:12px;color:var(--text-muted)">请确认离线压缩包已完整解压（切勿仅单独复制主程序），并检查该文件是否存在且与当前 CPU 架构一致。</span></div>' +
+      '<div class="modal-actions" style="margin-top:8px;justify-content:flex-end">' +
+      '<button class="btn btn-primary btn-sm" onclick="document.getElementById(\'pdfiumModal\').classList.add(\'hidden\')">知道了</button>' +
+      '</div></div></div>';
+  } else {
+    div.innerHTML = '<div class="modal" onclick="event.stopPropagation()">' +
+      '<div class="modal-title">需要下载 PDF 渲染组件</div>' +
+      '<div class="modal-body" style="padding:8px 0;font-size:13px;line-height:1.6;color:var(--text-secondary)">' +
+      reasonHtml +
+      'PDFium 是 Chromium 内核的 PDF 渲染引擎，用于加载和预览 PDF 发票。<br>' +
+      '<span style="font-size:12px;color:var(--text-muted)">下载后自动生效，无需重启。也可手动将 pdfium.dll 放到程序目录下的 tools 文件夹</span></div>' +
+      '<div class="modal-actions" style="flex-direction:column;gap:8px">' +
+      '<button class="btn btn-primary" style="width:100%" onclick="downloadPdfiumDll()">自动下载（约 7MB）</button>' +
+      '<button class="btn btn-sm" style="width:100%" onclick="openExternal(\'https://github.com/bblanchon/pdfium-binaries/releases\')">手动下载（GitHub Releases）</button>' +
+      '</div>' +
+      '<div class="modal-actions" style="margin-top:8px;justify-content:flex-end">' +
+      '<button class="btn btn-sm" onclick="document.getElementById(\'pdfiumModal\').classList.add(\'hidden\')">取消</button>' +
+      '</div></div></div>';
+  }
   div.onclick = function() { div.classList.add('hidden'); };
   document.body.appendChild(div);
 }
@@ -1800,8 +1871,10 @@ function loadFileFromDataUrlFast(fd) {
             }).catch(function(err2) {
               console.error('[PDF] PDFium fallback also failed:', err2);
               var errMsg = String(err2 || '');
-              if (errMsg.indexOf('pdfium.dll') >= 0 || errMsg.indexOf('不可用') >= 0) {
-                showPdfiumMissing('当前系统的 PDF 组件不可用，需要下载 PDFium 渲染引擎才能加载 PDF 文件。');
+              if (errMsg.indexOf('pdfium') >= 0 || errMsg.indexOf('不可用') >= 0) {
+                showPdfiumMissing(isLinuxPlatform()
+                  ? '离线 PDFium 组件（tools/libpdfium.so）未加载，请检查离线包目录是否完整。'
+                  : '当前系统的 PDF 组件不可用，需要下载 PDFium 渲染引擎才能加载 PDF 文件。');
               } else {
                 toast('PDF 渲染失败: ' + name);
               }
@@ -1809,8 +1882,10 @@ function loadFileFromDataUrlFast(fd) {
             });
           } else {
             var errMsg2 = String(err || '');
-            if (errMsg2.indexOf('pdfium.dll') >= 0 || errMsg2.indexOf('不可用') >= 0) {
-              showPdfiumMissing('当前系统的 PDF 组件不可用，需要下载 PDFium 渲染引擎才能加载 PDF 文件。');
+            if (errMsg2.indexOf('pdfium') >= 0 || errMsg2.indexOf('不可用') >= 0) {
+              showPdfiumMissing(isLinuxPlatform()
+                ? '离线 PDFium 组件（tools/libpdfium.so）未加载，请检查离线包目录是否完整。'
+                : '当前系统的 PDF 组件不可用，需要下载 PDFium 渲染引擎才能加载 PDF 文件。');
             } else {
               toast('PDF 渲染失败: ' + name);
             }
@@ -2851,7 +2926,7 @@ async function ctxExportDiagnostics() {
     var savePath = await invoke('plugin:dialog|save', {
       options: {
         title: '保存诊断报告',
-        defaultPath: defaultDir ? (defaultDir + (defaultDir.endsWith('\\')||defaultDir.endsWith('/')?'':'\\') + defaultName) : defaultName,
+        defaultPath: defaultDir ? joinPath(defaultDir, defaultName) : defaultName,
         filters: [{ name: '文本文件', extensions: ['txt'] }]
       }
     });
@@ -5285,7 +5360,7 @@ async function exportSettings() {
       var savePath = await invoke('plugin:dialog|save', {
         options: {
           title: '导出设置',
-          defaultPath: defaultDir ? (defaultDir + (defaultDir.endsWith('\\')||defaultDir.endsWith('/')?'':'\\') + defaultName) : defaultName,
+          defaultPath: defaultDir ? joinPath(defaultDir, defaultName) : defaultName,
           filters: [{ name: 'JSON 文件', extensions: ['json'] }]
         }
       });
@@ -5722,6 +5797,12 @@ window._tauriFileDrop = function(paths) {
 if (isTauri && invoke) {
   invoke('get_config').then(function(config) {
     if (config && typeof config.hasOcr === 'boolean') _ocrBuildFeature = config.hasOcr;
+    if (config && config.platform) _appPlatform = config.platform;
+    if (config && config.arch) _appArch = config.arch;
+    if (config && config.osName) _appOsName = config.osName;
+    if (config && typeof config.offlineMode === 'boolean') _offlineMode = config.offlineMode;
+    if (config && config.pathSep) _pathSep = config.pathSep;
+    applyPlatformUI();
     if (config && config.renderDpi && config.renderDpi !== PDF_RENDER_DPI) {
       console.error('[DPI] 前后端 DPI 不一致！前端=' + PDF_RENDER_DPI + ', Rust=' + config.renderDpi + '，请检查代码');
       toast('警告：渲染DPI配置不一致，打印质量可能受影响', 5000);
@@ -5885,10 +5966,12 @@ renderQuickLayoutList();
       invoke('check_winrt_pdf').then(function(available) {
         _winrtPdfAvailable = !!available;
         if (!_winrtPdfAvailable) {
-          console.warn('[PDF] WinRT PDF 组件不可用，将使用 PDFium fallback');
+          console.warn('[PDF] 使用 PDFium 渲染引擎');
           invoke('check_pdfium_available').then(function(pdfiumAvail) {
             if (!pdfiumAvail) {
-              showPdfiumMissing('当前系统的 PDF 组件不可用，需要下载 PDFium 渲染引擎才能加载 PDF 文件。');
+              showPdfiumMissing(isLinuxPlatform()
+                ? '未找到离线 PDFium 组件（tools/libpdfium.so），无法加载 PDF 文件。'
+                : '当前系统的 PDF 组件不可用，需要下载 PDFium 渲染引擎才能加载 PDF 文件。');
             }
           }).catch(function() {});
         }
@@ -5898,18 +5981,28 @@ renderQuickLayoutList();
         APP_VERSION = v;
         var el = document.getElementById('stVersion');
         if (el) {
-          el.innerHTML = 'v' + v + ' <span class="ver-check">🔄 检查更新</span>';
-          el.style.cursor = 'pointer';
-          el.title = '点击检查更新';
-          el.onclick = function() { checkForUpdates(false); };
+          if (_offlineMode) {
+            el.textContent = 'v' + v + ' 离线版';
+            el.style.cursor = 'default';
+            el.title = '国产化离线运行模式（无外部网络请求）';
+            el.onclick = null;
+          } else {
+            el.innerHTML = 'v' + v + ' <span class="ver-check">🔄 检查更新</span>';
+            el.style.cursor = 'pointer';
+            el.title = '点击检查更新';
+            el.onclick = function() { checkForUpdates(false); };
+          }
         }
         // Update version display in prefs panel too
         var pv = document.getElementById('prefsCurrentVersion');
         if (pv) pv.textContent = 'v' + v;
         syncUpdateChannelUI();
-        console.log('发票酱 v' + v + ' | isTauri:', isTauri);
-        // Auto-check for updates 5s after startup (silent — only shows modal if update exists)
-        setTimeout(function() { checkForUpdates(true); }, 5000);
+        applyPlatformUI();
+        console.log('发票酱 v' + v + ' | isTauri:', isTauri, '| platform:', _appPlatform, '| offline:', _offlineMode);
+        // 离线模式绝不向 GitHub 发外网请求
+        if (!_offlineMode) {
+          setTimeout(function() { if (!_offlineMode) checkForUpdates(true); }, 5000);
+        }
       }).catch(function() {});
       try { invoke('show_window'); } catch(e) {}
       // Restore file list from last session if memory is enabled
@@ -6746,7 +6839,7 @@ async function exportSummaryCsv() {
       var savePath = await invoke('plugin:dialog|save', {
         options: {
           title: '保存汇总表',
-          defaultPath: defaultDir ? (defaultDir + (defaultDir.endsWith('\\')||defaultDir.endsWith('/')?'':'\\') + defaultName) : defaultName,
+          defaultPath: defaultDir ? joinPath(defaultDir, defaultName) : defaultName,
           filters: [{ name: 'CSV 文件', extensions: ['csv'] }]
         }
       });
@@ -7052,7 +7145,7 @@ async function executeRename() {
     // Use _filePath (images/OFD) or _pdfPath (PDF pages) as rename source
     var srcPath = p.fileObj._filePath || p.fileObj._pdfPath || '';
     var srcDir = srcPath.substring(0, Math.max(srcPath.lastIndexOf('\\'), srcPath.lastIndexOf('/')));
-    var newPath = srcDir + (srcDir.endsWith('\\') || srcDir.endsWith('/') ? '' : '\\') + p.newName;
+    var newPath = joinPath(srcDir, p.newName);
 
     try {
       var isBrowserMode = !isTauri || !invoke;

@@ -17,6 +17,7 @@ pub struct DiagItem {
     pub summary: String,
 }
 
+#[cfg(feature = "tauri-app")]
 #[tauri::command]
 pub async fn export_diagnostics(files: Vec<DiagItem>, exported_at: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || build_report(&files, &exported_at))
@@ -33,16 +34,33 @@ fn sanitize_file_name(path: &str) -> String {
     if ext.is_empty() { stem_s } else { format!("{}.{}", stem_s, ext) }
 }
 
-fn build_report(files: &[DiagItem], exported_at: &str) -> String {
+pub fn build_report(files: &[DiagItem], exported_at: &str) -> String {
     let mut r = String::new();
     r.push_str("发票酱 诊断报告\n");
     r.push_str("================\n");
     r.push_str(&format!(
-        "版本: {} ({})\n",
+        "版本: {} ({}{})\n",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(feature = "ocr") { "OCR版" } else { "轻量版" }
+        if cfg!(feature = "ocr") { "OCR版" } else { "轻量版" },
+        if cfg!(feature = "standalone") { " / 离线独立版" } else { "" }
     ));
-    r.push_str(&format!("系统: {}\n", std::env::consts::OS));
+    #[cfg(unix)]
+    r.push_str(&format!(
+        "系统: {} / {} ({})\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::linux_print::detect_os_pretty_name()
+    ));
+    #[cfg(not(unix))]
+    r.push_str(&format!("系统: {} / {}\n", std::env::consts::OS, std::env::consts::ARCH));
+    r.push_str(&format!(
+        "PDFium: {}\n",
+        if crate::pdfium_print::find_pdfium_dll().is_some() { "可用" } else { "未找到" }
+    ));
+    r.push_str(&format!(
+        "中文字体: {}\n",
+        if crate::pdf_engine::find_system_font_path().is_some() { "可用" } else { "未找到" }
+    ));
     r.push_str(&format!("导出时间: {}\n", exported_at));
     r.push_str("\n说明: 报告已脱敏（汉字→汉 / 数字→9 / 字母→A / 空格→·），不含任何原文内容；\n");
     r.push_str("      数字、标点与坐标结构完整保留，用于定位渲染/识别问题。\n");

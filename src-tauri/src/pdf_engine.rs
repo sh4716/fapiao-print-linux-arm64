@@ -408,13 +408,21 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
     Ok(results)
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Result<Vec<RenderedPage>, String> {
+    render_pdf_pages_pdfium(pdf_path, dpi, use_jpeg)
+}
+
 pub(crate) fn render_pdf_pages_pdfium(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Result<Vec<RenderedPage>, String> {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
 
     if crate::pdfium_print::find_pdfium_dll().is_none() {
-        return Err("pdfium.dll 不可用，无法使用 PDFium 渲染".to_string());
+        return Err(format!(
+            "{} 不可用，无法使用 PDFium 渲染",
+            crate::pdfium_print::PDFIUM_LIB_NAME
+        ));
     }
 
     let pdf_bytes = std::fs::read(pdf_path)
@@ -474,6 +482,7 @@ fn convert_png_data_url_to_jpeg(data_url: &str) -> Result<(String, String), Stri
     Ok((format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string()))
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn check_winrt_pdf_available() -> bool {
     use windows::core::HSTRING;
     use windows::Storage::StorageFile;
@@ -513,6 +522,11 @@ pub(crate) fn check_winrt_pdf_available() -> bool {
             false
         }
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn check_winrt_pdf_available() -> bool {
+    false
 }
 
 /// Render a single PDF page and run OCR on it — zero IPC round-trip for OCR.
@@ -863,8 +877,69 @@ pub(crate) fn render_and_ocr_pdf(pdf_path: &str, dpi: u32, ocr_precision: Option
 }
 
 #[cfg(all(not(target_os = "windows"), feature = "ocr"))]
-pub(crate) fn render_and_ocr_pdf(_pdf_path: &str, _dpi: u32) -> Result<Vec<RenderedOcrPage>, String> {
-    Ok(vec![])
+pub(crate) fn ocr_pdf_page(
+    pdf_path: &str,
+    page_index: u32,
+    dpi: Option<u32>,
+    ocr_precision: Option<&str>,
+) -> Result<OcrResult, String> {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭".to_string());
+    }
+    let pdf_bytes = std::fs::read(pdf_path)
+        .map_err(|e| format!("读取PDF文件失败: {}", e))?;
+    let max_dpi = dpi.unwrap_or(1200);
+    let max_dim = ocr_max_dim_for_precision(ocr_precision.unwrap_or("standard"));
+    let img = crate::pdfium_print::render_pdf_page_to_dynamic_image(
+        &pdf_bytes, page_index, max_dim, max_dpi,
+    )?;
+    log::info!(
+        "ocr_pdf_page (PDFium): page {} ({}x{}) decoded, running OCR",
+        page_index + 1, img.width(), img.height()
+    );
+    run_ocr_on_image(img, max_dim)
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "ocr"))]
+pub(crate) fn render_and_ocr_pdf(
+    pdf_path: &str,
+    dpi: u32,
+    ocr_precision: Option<&str>,
+) -> Result<Vec<RenderedOcrPage>, String> {
+    use base64::Engine;
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭".to_string());
+    }
+    let pdf_bytes = std::fs::read(pdf_path)
+        .map_err(|e| format!("读取PDF文件失败: {}", e))?;
+    let max_dim = ocr_max_dim_for_precision(ocr_precision.unwrap_or("standard"));
+    let pages = crate::pdfium_print::render_pdf_pages_to_dynamic_images(&pdf_bytes, dpi, 3508)?;
+
+    let mut results = Vec::with_capacity(pages.len());
+    for (idx, img, eff_dpi) in pages {
+        if SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err("应用正在关闭，渲染已中止".to_string());
+        }
+        let w = img.width();
+        let h = img.height();
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png)
+            .map_err(|e| format!("PNG编码失败: {}", e))?;
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png_buf.into_inner())
+        );
+        let ocr_result = run_ocr_on_image(img, max_dim).ok();
+        results.push(RenderedOcrPage {
+            index: idx,
+            image_data_url: data_url,
+            width: w,
+            height: h,
+            render_dpi: eff_dpi,
+            ocr_result,
+        });
+    }
+    Ok(results)
 }
 
 // =====================================================
@@ -1315,12 +1390,22 @@ pub fn get_default_printer_name() -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+pub fn get_default_printer_name() -> Option<String> {
+    crate::linux_print::get_default_printer_name()
+}
+
+#[cfg(unix)]
+pub fn list_printers() -> Result<Vec<PrinterInfo>, String> {
+    crate::linux_print::list_printers()
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
 pub fn get_default_printer_name() -> Option<String> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", unix)))]
 pub fn list_printers() -> Result<Vec<PrinterInfo>, String> {
     Ok(vec![])
 }
@@ -2722,41 +2807,41 @@ fn get_ocr_engine() -> Result<std::sync::MutexGuard<'static, Option<ocr_rs::OcrE
             .ok_or("无法获取exe目录")?
             .to_path_buf();
 
-        // Tauri 2.x bundle.resources preserves directory structure:
-        // "models/X.mnn" → <exe_dir>/models/X.mnn
-        // Also try <exe_dir>/X.mnn as fallback (green portable deployment)
-        let det_path = if exe_dir.join("models").join("PP-OCRv6_small_det.mnn").exists() {
-            exe_dir.join("models").join("PP-OCRv6_small_det.mnn")
-        } else {
-            exe_dir.join("PP-OCRv6_small_det.mnn")
+        // Tauri 2.x bundle.resources & 离线目录结构查找模型文件：
+        // 1. <exe_dir>/models/  2. <exe_dir>/  3. <exe_dir>/../share/ticketchan/models/
+        let resolve_model = |filename: &str| -> std::path::PathBuf {
+            let candidates = [
+                exe_dir.join("models").join(filename),
+                exe_dir.join(filename),
+                exe_dir.join("../share/ticketchan/models").join(filename),
+            ];
+            for c in &candidates {
+                if c.exists() {
+                    return c.clone();
+                }
+            }
+            candidates[0].clone()
         };
-        let rec_path = if exe_dir.join("models").join("PP-OCRv6_small_rec.mnn").exists() {
-            exe_dir.join("models").join("PP-OCRv6_small_rec.mnn")
-        } else {
-            exe_dir.join("PP-OCRv6_small_rec.mnn")
-        };
-        let keys_path = if exe_dir.join("models").join("ppocr_keys_v6_small.txt").exists() {
-            exe_dir.join("models").join("ppocr_keys_v6_small.txt")
-        } else {
-            exe_dir.join("ppocr_keys_v6_small.txt")
-        };
+        let det_path = resolve_model("PP-OCRv6_small_det.mnn");
+        let rec_path = resolve_model("PP-OCRv6_small_rec.mnn");
+        let keys_path = resolve_model("ppocr_keys_v6_small.txt");
 
         // Validate model files exist
         if !det_path.exists() {
             return Err(format!(
-                "OCR检测模型不存在: {}（请确保模型文件在exe同级目录或models子目录）",
+                "OCR检测模型不存在: {}（请确保模型文件在程序同级目录或 models 子目录）",
                 det_path.display()
             ));
         }
         if !rec_path.exists() {
             return Err(format!(
-                "OCR识别模型不存在: {}（请确保模型文件在exe同级目录或models子目录）",
+                "OCR识别模型不存在: {}（请确保模型文件在程序同级目录或 models 子目录）",
                 rec_path.display()
             ));
         }
         if !keys_path.exists() {
             return Err(format!(
-                "OCR字符集文件不存在: {}（请确保模型文件在exe同级目录或models子目录）",
+                "OCR字符集文件不存在: {}（请确保模型文件在程序同级目录或 models 子目录）",
                 keys_path.display()
             ));
         }
@@ -3450,6 +3535,8 @@ pub struct RenderSettings {
     pub copies: u32,
     #[serde(default)]
     pub duplex: bool,
+    #[serde(default)]
+    pub collate: Option<bool>,
     /// 老打印机兼容模式（issue #46）：生成后把整份 PDF 逐页栅格化成纯位图 PDF
     /// （无 SMask 透明 / 无嵌入字体 / 经典 xref 表），等效 Ghostscript 重写；
     /// 代价是失去矢量锐度，故默认关闭、仅在设置里显式开启。
@@ -3915,23 +4002,159 @@ fn days_to_ymd(days: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-/// Load SimHei font from system fonts directory.
-/// Returns FontArc if successful, logs error and returns None if not.
-fn load_system_font() -> Option<ab_glyph::FontArc> {
-    let font_data = match std::fs::read("C:\\Windows\\Fonts\\simhei.ttf") {
-        Ok(d) => d,
-        Err(e) => {
-            log::error!("load_system_font: failed to read simhei.ttf: {}", e);
-            return None;
-        }
-    };
-    match ab_glyph::FontArc::try_from_vec(font_data) {
-        Ok(f) => Some(f),
-        Err(e) => {
-            log::error!("load_system_font: failed to parse simhei.ttf: {}", e);
-            None
+/// 查找可用的中文字体文件路径（支持离线条目、Windows、银河麒麟 V10 SP1 / Linux 系统字体与 fontconfig 回退）
+pub fn find_system_font_path() -> Option<std::path::PathBuf> {
+    // 1. 环境变量显式指定
+    if let Ok(env_font) = std::env::var("TICKETCHAN_FONT_PATH") {
+        let p = std::path::PathBuf::from(env_font.trim());
+        if p.is_file() {
+            return Some(p);
         }
     }
+
+    // 2. 离线打包字体目录（<exe_dir>/fonts/ 与 <exe_dir>/../share/ticketchan/fonts/）
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let font_dirs = [
+                parent.join("fonts"),
+                parent.join("../share/ticketchan/fonts"),
+            ];
+            let preferred = [
+                "cjk.ttf",
+                "cjk.otf",
+                "cjk.ttc",
+                "simhei.ttf",
+                "wqy-microhei.ttc",
+                "wqy-microhei.ttf",
+                "wqy-zenhei.ttc",
+                "NotoSansCJKsc-Regular.otf",
+                "NotoSansCJK-Regular.ttc",
+                "DroidSansFallbackFull.ttf",
+            ];
+            for dir in &font_dirs {
+                for name in &preferred {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                                let ext = ext.to_ascii_lowercase();
+                                if ext == "ttf" || ext == "otf" || ext == "ttc" {
+                                    return Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Windows 系统字体
+    #[cfg(target_os = "windows")]
+    {
+        for p in [
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simsun.ttc",
+        ] {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+
+    // 4. Linux / 银河麒麟 V10 SP1 常见预装中文字体
+    #[cfg(unix)]
+    {
+        let linux_candidates = [
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+            "/usr/share/fonts/truetype/arphic/ukai.ttc",
+            "/usr/share/fonts/truetype/kylin/KylinSans-Regular.ttf",
+            "/usr/share/fonts/truetype/fangzheng/FZHTJW.TTF",
+            "/usr/share/fonts/winfonts/simhei.ttf",
+            "/usr/share/fonts/truetype/msttcorefonts/simhei.ttf",
+        ];
+        for p in &linux_candidates {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+
+        // 5. 银河麒麟 / 通用 Linux：通过 fontconfig (fc-match) 动态查找任意支持中文的字体
+        if let Ok(output) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", ":lang=zh:style=Regular"])
+            .output()
+        {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let pb = std::path::PathBuf::from(&s);
+                if !s.is_empty() && pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+        if let Ok(output) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", ":lang=zh"])
+            .output()
+        {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let pb = std::path::PathBuf::from(&s);
+                if !s.is_empty() && pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// 加载中文字体（带全局缓存；使用 try_from_vec_and_index 同时兼容 TTF/OTF 与 TTC 字体集）
+fn load_system_font() -> Option<ab_glyph::FontArc> {
+    static CACHED_FONT: std::sync::OnceLock<Option<ab_glyph::FontArc>> = std::sync::OnceLock::new();
+    CACHED_FONT
+        .get_or_init(|| {
+            let path = match find_system_font_path() {
+                Some(p) => p,
+                None => {
+                    log::error!("load_system_font: no CJK font found in bundled fonts/ or system font dirs");
+                    return None;
+                }
+            };
+            let font_data = match std::fs::read(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    log::error!("load_system_font: failed to read {}: {}", path.display(), e);
+                    return None;
+                }
+            };
+            match ab_glyph::FontVec::try_from_vec_and_index(font_data, 0) {
+                Ok(f) => {
+                    log::info!("load_system_font: loaded CJK font from {}", path.display());
+                    Some(ab_glyph::FontArc::new(f))
+                }
+                Err(e) => {
+                    log::error!("load_system_font: failed to parse {}: {}", path.display(), e);
+                    None
+                }
+            }
+        })
+        .clone()
 }
 
 /// Render page number and/or print date text to a RGBA image with transparency.
@@ -4753,8 +4976,8 @@ fn generate_pdf_from_layout_inner(
         || request.settings.footer_text.as_ref().map_or(false, |t| !t.is_empty())
         || (request.settings.watermark && request.settings.watermark_text.as_ref().map_or(false, |t| !t.is_empty()))
         || request.settings.paste_mode;
-    let font_warning = if needs_text && !std::path::Path::new("C:\\Windows\\Fonts\\simhei.ttf").exists() {
-        Some("系统缺少中文字体(simhei.ttf)，页脚/水印/页码将不显示".to_string())
+    let font_warning = if needs_text && load_system_font().is_none() {
+        Some("未找到中文字体（可将 .ttf/.ttc 放入程序 fonts 目录），页脚/水印/页码将不显示".to_string())
     } else {
         None
     };
@@ -6851,20 +7074,11 @@ const COMPAT_FLAT_DPI: u32 = 300;
 /// 输出为 PDF 1.4 + 经典 xref 表、每页一个 JPEG Image XObject——没有 SMask 透明、
 /// 没有嵌入字体、没有对象流/交叉引用流，只认图元的老 RIP/驱动不会再丢元素。
 fn apply_compat_flat(output_path: &std::path::Path, on_progress: Option<&ProgressFn>) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        flatten_pdf_to_raster(output_path, COMPAT_FLAT_DPI, on_progress)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (output_path, on_progress);
-        Err("老打印机兼容模式需要 PDFium 渲染，仅支持 Windows".to_string())
-    }
+    flatten_pdf_to_raster(output_path, COMPAT_FLAT_DPI, on_progress)
 }
 
-/// 逐页渲染（白底、含标注/签章）→ JPEG → 重建纯位图 PDF。依赖 PDFium（与静默打印同一组件）。
+/// 逐页渲染（白底、含标注/签章）→ JPEG → 重建纯位图 PDF。依赖 PDFium（Windows 为 pdfium.dll，Linux 为 libpdfium.so）。
 /// 渲染进度以 "flatten" 阶段上报——300dpi 渲染是这一段最耗时的工作，不上报界面会静默数秒。
-#[cfg(target_os = "windows")]
 fn flatten_pdf_to_raster(
     path: &std::path::Path,
     dpi: u32,
@@ -6879,7 +7093,7 @@ fn flatten_pdf_to_raster(
         dpi,
         page_cb.as_ref().map(|c| c as &dyn Fn(u32, u32)),
     )
-    .map_err(|e| format!("兼容模式：PDFium 渲染失败（需先下载 PDFium 组件）: {}", e))?;
+    .map_err(|e| format!("兼容模式：PDFium 渲染失败（请检查 {} 组件）: {}", crate::pdfium_print::PDFIUM_LIB_NAME, e))?;
     if pages.is_empty() {
         return Err("兼容模式：没有可栅格化的页面".to_string());
     }

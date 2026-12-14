@@ -1,21 +1,27 @@
 #![allow(non_camel_case_types)]
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CString};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::LazyLock;
 
+#[cfg(target_os = "windows")]
 use windows::core::PCWSTR;
+#[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::*;
 // GDI 打印 thunk（StartDocW/EndDoc/StartPage 等）在 windows 0.58 中位于 Storage::Xps 模块
+#[cfg(target_os = "windows")]
 use windows::Win32::Storage::Xps::*;
 
 type FPDF_DOCUMENT = *mut c_void;
 type FPDF_PAGE = *mut c_void;
 type FPDF_BITMAP = *mut c_void;
 
+#[cfg(target_os = "windows")]
 type FnRenderPage = unsafe extern "C" fn(*mut c_void, FPDF_PAGE, i32, i32, i32, i32, i32, i32);
 
+#[cfg(target_os = "windows")]
 extern "C" {
     fn SafeCallRenderPage(
         func: FnRenderPage,
@@ -30,24 +36,35 @@ extern "C" {
     ) -> u32;
 }
 
-type FnInitLibrary = unsafe fn();
-type FnDestroyLibrary = unsafe fn();
-type FnLoadMemDocument = unsafe fn(*const c_void, i32, *const u8) -> FPDF_DOCUMENT;
-type FnGetPageCount = unsafe fn(FPDF_DOCUMENT) -> i32;
-type FnGetPageWidthF = unsafe fn(FPDF_PAGE) -> f32;
-type FnGetPageHeightF = unsafe fn(FPDF_PAGE) -> f32;
-type FnLoadPage = unsafe fn(FPDF_DOCUMENT, i32) -> FPDF_PAGE;
-type FnClosePage = unsafe fn(FPDF_PAGE);
-type FnCloseDocument = unsafe fn(FPDF_DOCUMENT);
-type FnGetLastError = unsafe fn() -> i32;
-type FnBitmapCreate = unsafe fn(i32, i32, i32) -> FPDF_BITMAP;
-type FnBitmapFillRect = unsafe fn(FPDF_BITMAP, i32, i32, i32, i32, u32);
-type FnRenderPageBitmap = unsafe fn(FPDF_BITMAP, FPDF_PAGE, i32, i32, i32, i32, i32, i32);
-type FnBitmapGetBuffer = unsafe fn(FPDF_BITMAP) -> *mut c_void;
-type FnBitmapGetStride = unsafe fn(FPDF_BITMAP) -> i32;
-type FnBitmapDestroy = unsafe fn(FPDF_BITMAP);
+#[allow(non_snake_case)]
+#[repr(C)]
+struct FPDF_LIBRARY_CONFIG {
+    version: i32,
+    m_pUserFontPaths: *const *const c_char,
+    m_pIsolate: *mut c_void,
+    m_v8EmbedderSlot: u32,
+}
+
+type FnInitLibrary = unsafe extern "C" fn();
+type FnInitLibraryWithConfig = unsafe extern "C" fn(*const FPDF_LIBRARY_CONFIG);
+type FnDestroyLibrary = unsafe extern "C" fn();
+type FnLoadMemDocument = unsafe extern "C" fn(*const c_void, i32, *const u8) -> FPDF_DOCUMENT;
+type FnGetPageCount = unsafe extern "C" fn(FPDF_DOCUMENT) -> i32;
+type FnGetPageWidthF = unsafe extern "C" fn(FPDF_PAGE) -> f32;
+type FnGetPageHeightF = unsafe extern "C" fn(FPDF_PAGE) -> f32;
+type FnLoadPage = unsafe extern "C" fn(FPDF_DOCUMENT, i32) -> FPDF_PAGE;
+type FnClosePage = unsafe extern "C" fn(FPDF_PAGE);
+type FnCloseDocument = unsafe extern "C" fn(FPDF_DOCUMENT);
+type FnGetLastError = unsafe extern "C" fn() -> i32;
+type FnBitmapCreate = unsafe extern "C" fn(i32, i32, i32) -> FPDF_BITMAP;
+type FnBitmapFillRect = unsafe extern "C" fn(FPDF_BITMAP, i32, i32, i32, i32, u32);
+type FnRenderPageBitmap = unsafe extern "C" fn(FPDF_BITMAP, FPDF_PAGE, i32, i32, i32, i32, i32, i32);
+type FnBitmapGetBuffer = unsafe extern "C" fn(FPDF_BITMAP) -> *mut c_void;
+type FnBitmapGetStride = unsafe extern "C" fn(FPDF_BITMAP) -> i32;
+type FnBitmapDestroy = unsafe extern "C" fn(FPDF_BITMAP);
 
 const FPDF_ANNOT: i32 = 0x01;
+#[cfg(target_os = "windows")]
 const FPDF_PRINTING: i32 = 0x800;
 
 const FPDF_ERR_SUCCESS: i32 = 0;
@@ -60,13 +77,15 @@ const FPDF_ERR_PAGE: i32 = 6;
 
 struct PdfiumFuncs {
     init_library: FnInitLibrary,
+    init_library_with_config: Option<FnInitLibraryWithConfig>,
     _destroy_library: FnDestroyLibrary,
     load_mem_document: FnLoadMemDocument,
     get_page_count: FnGetPageCount,
     get_page_width_f: FnGetPageWidthF,
     get_page_height_f: FnGetPageHeightF,
     load_page: FnLoadPage,
-    render_page: FnRenderPage,
+    #[cfg(target_os = "windows")]
+    render_page: Option<FnRenderPage>,
     close_page: FnClosePage,
     close_document: FnCloseDocument,
     get_last_error: FnGetLastError,
@@ -81,43 +100,152 @@ struct PdfiumFuncs {
 struct PdfiumState {
     _lib: libloading::Library,
     funcs: PdfiumFuncs,
+    // Keep C strings alive for PDFium's lifetime when FPDF_InitLibraryWithConfig is used
+    _font_path_cstrings: Vec<CString>,
+    _font_path_ptrs: Vec<*const c_char>,
 }
+
+// SAFETY: Access is serialized through PDFIUM Mutex; raw pointers point to owned immutable CStrings inside PdfiumState.
+unsafe impl Send for PdfiumState {}
 
 static PDFIUM: LazyLock<std::sync::Mutex<Option<PdfiumState>>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
+
+#[cfg(target_os = "windows")]
+pub const PDFIUM_LIB_NAME: &str = "pdfium.dll";
+#[cfg(target_os = "linux")]
+pub const PDFIUM_LIB_NAME: &str = "libpdfium.so";
+#[cfg(target_os = "macos")]
+pub const PDFIUM_LIB_NAME: &str = "libpdfium.dylib";
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+pub const PDFIUM_LIB_NAME: &str = "libpdfium.so";
+
+fn collect_pdfium_font_dirs() -> (Vec<CString>, Vec<*const c_char>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let bundled_fonts = parent.join("fonts");
+            if bundled_fonts.is_dir() {
+                dirs.push(bundled_fonts);
+            }
+            let share_fonts = parent.join("../share/ticketchan/fonts");
+            if share_fonts.is_dir() {
+                dirs.push(share_fonts);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for p in [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            "/usr/share/fonts/truetype",
+            "/usr/share/fonts/opentype",
+        ] {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                dirs.push(pb);
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let user_fonts = home.join(".local/share/fonts");
+            if user_fonts.is_dir() {
+                dirs.push(user_fonts);
+            }
+            let dot_fonts = home.join(".fonts");
+            if dot_fonts.is_dir() {
+                dirs.push(dot_fonts);
+            }
+        }
+    }
+
+    let cstrings: Vec<CString> = dirs
+        .into_iter()
+        .filter_map(|p| CString::new(p.to_string_lossy().as_bytes()).ok())
+        .collect();
+    let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(ptr::null());
+    (cstrings, ptrs)
+}
 
 fn with_pdfium<F, R>(f: F) -> Result<R, String>
 where
     F: FnOnce(&PdfiumFuncs) -> Result<R, String>,
 {
-    let mut guard = PDFIUM.lock().unwrap();
+    let mut guard = PDFIUM.lock().map_err(|_| "PDFium 互斥锁异常".to_string())?;
     if guard.is_none() {
-        let lib = load_pdfium_dll()?;
+        let lib = load_pdfium_lib()?;
         let funcs = get_pdfium_funcs(&lib)?;
-        unsafe { (funcs.init_library)() };
-        log::info!("PDFium library initialized");
-        *guard = Some(PdfiumState { _lib: lib, funcs });
+        let (font_cstrings, font_ptrs) = collect_pdfium_font_dirs();
+        if let (Some(init_cfg), true) = (funcs.init_library_with_config, !font_cstrings.is_empty()) {
+            let cfg = FPDF_LIBRARY_CONFIG {
+                version: 2,
+                m_pUserFontPaths: font_ptrs.as_ptr(),
+                m_pIsolate: ptr::null_mut(),
+                m_v8EmbedderSlot: 0,
+            };
+            unsafe { init_cfg(&cfg) };
+            log::info!("PDFium library initialized with {} font dirs", font_cstrings.len());
+        } else {
+            unsafe { (funcs.init_library)() };
+            log::info!("PDFium library initialized");
+        }
+        *guard = Some(PdfiumState {
+            _lib: lib,
+            funcs,
+            _font_path_cstrings: font_cstrings,
+            _font_path_ptrs: font_ptrs,
+        });
     }
     let state = guard.as_ref().unwrap();
     f(&state.funcs)
 }
 
-fn load_pdfium_dll() -> Result<libloading::Library, String> {
+fn candidate_pdfium_paths() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("TICKETCHAN_PDFIUM_PATH") {
+        let p = PathBuf::from(env_path.trim());
+        if !p.as_os_str().is_empty() {
+            candidates.push(p);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            let dll_path = parent.join("tools").join("pdfium.dll");
-            if dll_path.exists() {
-                log::info!("Loading pdfium.dll from: {}", dll_path.display());
-                return unsafe {
-                    libloading::Library::new(&dll_path)
-                        .map_err(|e| format!("加载 pdfium.dll 失败: {}", e))
-                };
-            }
+            candidates.push(parent.join("tools").join(PDFIUM_LIB_NAME));
+            candidates.push(parent.join(PDFIUM_LIB_NAME));
+            candidates.push(parent.join("lib").join(PDFIUM_LIB_NAME));
+            candidates.push(parent.join("../lib").join(PDFIUM_LIB_NAME));
+            candidates.push(parent.join("../lib/ticketchan").join(PDFIUM_LIB_NAME));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/libpdfium.so"));
+        candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libpdfium.so"));
+        candidates.push(PathBuf::from("/usr/lib/loongarch64-linux-gnu/libpdfium.so"));
+        candidates.push(PathBuf::from("/usr/local/lib/libpdfium.so"));
+        candidates.push(PathBuf::from("/usr/lib/libpdfium.so"));
+    }
+    candidates
+}
+
+fn load_pdfium_lib() -> Result<libloading::Library, String> {
+    for path in candidate_pdfium_paths() {
+        if path.exists() {
+            log::info!("Loading {} from: {}", PDFIUM_LIB_NAME, path.display());
+            return unsafe {
+                libloading::Library::new(&path)
+                    .map_err(|e| format!("加载 {} 失败 ({}): {}", PDFIUM_LIB_NAME, path.display(), e))
+            };
         }
     }
     unsafe {
-        libloading::Library::new("pdfium.dll")
-            .map_err(|e| format!("未找到 pdfium.dll，请将 pdfium.dll 放到 tools 目录下: {}", e))
+        libloading::Library::new(PDFIUM_LIB_NAME).map_err(|e| {
+            format!(
+                "未找到 {}，请确认离线包中 tools/{} 完整存在: {}",
+                PDFIUM_LIB_NAME, PDFIUM_LIB_NAME, e
+            )
+        })
     }
 }
 
@@ -131,16 +259,26 @@ fn get_pdfium_funcs(lib: &libloading::Library) -> Result<PdfiumFuncs, String> {
             }
         };
     }
+    let init_library_with_config = unsafe {
+        lib.get::<FnInitLibraryWithConfig>(b"FPDF_InitLibraryWithConfig\0")
+            .ok()
+            .map(|f| *f)
+    };
+    #[cfg(target_os = "windows")]
+    let render_page = unsafe {
+        lib.get::<FnRenderPage>(b"FPDF_RenderPage\0").ok().map(|f| *f)
+    };
     Ok(PdfiumFuncs {
         init_library: get_fn!(b"FPDF_InitLibrary\0", FnInitLibrary)?,
+        init_library_with_config,
         _destroy_library: get_fn!(b"FPDF_DestroyLibrary\0", FnDestroyLibrary)?,
         load_mem_document: get_fn!(b"FPDF_LoadMemDocument\0", FnLoadMemDocument)?,
         get_page_count: get_fn!(b"FPDF_GetPageCount\0", FnGetPageCount)?,
         get_page_width_f: get_fn!(b"FPDF_GetPageWidthF\0", FnGetPageWidthF)?,
         get_page_height_f: get_fn!(b"FPDF_GetPageHeightF\0", FnGetPageHeightF)?,
         load_page: get_fn!(b"FPDF_LoadPage\0", FnLoadPage)?,
-        render_page: get_fn!(b"FPDF_RenderPage\0", FnRenderPage)
-            .map_err(|e| format!("FPDF_RenderPage 不可用 (需要 Windows 版 PDFium): {}", e))?,
+        #[cfg(target_os = "windows")]
+        render_page,
         close_page: get_fn!(b"FPDF_ClosePage\0", FnClosePage)?,
         close_document: get_fn!(b"FPDF_CloseDocument\0", FnCloseDocument)?,
         get_last_error: get_fn!(b"FPDF_GetLastError\0", FnGetLastError)?,
@@ -166,16 +304,210 @@ fn pdfium_err_desc(code: i32) -> &'static str {
     }
 }
 
-pub fn find_pdfium_dll() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let dll_path = parent.join("tools").join("pdfium.dll");
-            if dll_path.exists() {
-                return Some(dll_path);
-            }
+pub fn find_pdfium_dll() -> Option<PathBuf> {
+    for p in candidate_pdfium_paths() {
+        if p.exists() {
+            return Some(p);
         }
     }
     None
+}
+
+/// 探测并实际验证 PDFium 动态库可加载、可初始化（--self-check 与启动检测用）
+pub fn verify_pdfium_loadable() -> Result<String, String> {
+    let found = find_pdfium_dll()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| PDFIUM_LIB_NAME.to_string());
+    with_pdfium(|_| Ok(()))?;
+    Ok(found)
+}
+
+/// 内部辅助：将已打开的 PDF 页面直接渲染为 RgbaImage（无 PNG 编解码开销）
+fn render_page_to_rgba(
+    funcs: &PdfiumFuncs,
+    page: FPDF_PAGE,
+    bmp_w: i32,
+    bmp_h: i32,
+    page_idx: i32,
+) -> Result<image::RgbaImage, String> {
+    if bmp_w <= 0 || bmp_h <= 0 {
+        return Err(format!("第 {} 页渲染尺寸无效 ({}x{})", page_idx + 1, bmp_w, bmp_h));
+    }
+
+    let bitmap = unsafe { (funcs.bitmap_create)(bmp_w, bmp_h, 0) };
+    if bitmap.is_null() {
+        return Err(format!("创建位图失败 (第 {} 页, {}x{})", page_idx + 1, bmp_w, bmp_h));
+    }
+
+    unsafe { (funcs.bitmap_fill_rect)(bitmap, 0, 0, bmp_w, bmp_h, 0xFFFFFFFF) };
+    unsafe {
+        (funcs.render_page_bitmap)(bitmap, page, 0, 0, bmp_w, bmp_h, 0, FPDF_ANNOT);
+    }
+
+    let stride = unsafe { (funcs.bitmap_get_stride)(bitmap) };
+    let buffer = unsafe { (funcs.bitmap_get_buffer)(bitmap) };
+
+    let img = if !buffer.is_null() && stride > 0 {
+        let row_len = (bmp_w as usize * 4).min(stride as usize);
+        unsafe {
+            let mut rgba = Vec::with_capacity(bmp_w as usize * bmp_h as usize * 4);
+            for y in 0..bmp_h {
+                let row_start = buffer.add(y as usize * stride as usize);
+                let row = std::slice::from_raw_parts(row_start as *const u8, row_len);
+                for x in 0..bmp_w as usize {
+                    let b = row[x * 4];
+                    let g = row[x * 4 + 1];
+                    let r = row[x * 4 + 2];
+                    rgba.push(r);
+                    rgba.push(g);
+                    rgba.push(b);
+                    rgba.push(255);
+                }
+            }
+            image::RgbaImage::from_raw(bmp_w as u32, bmp_h as u32, rgba)
+                .unwrap_or_else(|| image::RgbaImage::new(bmp_w as u32, bmp_h as u32))
+        }
+    } else {
+        image::RgbaImage::new(bmp_w as u32, bmp_h as u32)
+    };
+
+    unsafe { (funcs.bitmap_destroy)(bitmap) };
+    Ok(img)
+}
+
+/// 直接渲染单页 PDF 到 DynamicImage（供 Linux/跨平台 OCR 零编解码使用）
+#[allow(dead_code)]
+pub fn render_pdf_page_to_dynamic_image(
+    pdf_bytes: &[u8],
+    page_index: u32,
+    target_max_dim: u32,
+    max_dpi: u32,
+) -> Result<image::DynamicImage, String> {
+    if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭".to_string());
+    }
+    let pdf_len = pdf_bytes.len();
+    if pdf_len > i32::MAX as usize {
+        return Err(format!("PDF 文件过大 ({} bytes)", pdf_len));
+    }
+
+    with_pdfium(|funcs| {
+        let doc = unsafe {
+            (funcs.load_mem_document)(pdf_bytes.as_ptr() as *const c_void, pdf_len as i32, ptr::null())
+        };
+        if doc.is_null() {
+            let err = unsafe { (funcs.get_last_error)() };
+            return Err(format!("PDFium 无法加载 PDF 文档 (错误: {})", pdfium_err_desc(err)));
+        }
+        let pc = unsafe { (funcs.get_page_count)(doc) };
+        if pc <= 0 || page_index >= pc as u32 {
+            unsafe { (funcs.close_document)(doc) };
+            return Err(format!("页码超出范围: 请求第{}页，共{}页", page_index + 1, pc.max(0)));
+        }
+
+        let page = unsafe { (funcs.load_page)(doc, page_index as i32) };
+        if page.is_null() {
+            let err = unsafe { (funcs.get_last_error)() };
+            unsafe { (funcs.close_document)(doc) };
+            return Err(format!("无法加载第 {} 页 (错误: {})", page_index + 1, pdfium_err_desc(err)));
+        }
+
+        let page_w = unsafe { (funcs.get_page_width_f)(page) };
+        let page_h = unsafe { (funcs.get_page_height_f)(page) };
+        if page_w <= 0.0 || page_h <= 0.0 {
+            unsafe { (funcs.close_page)(page) };
+            unsafe { (funcs.close_document)(doc) };
+            return Err(format!("第 {} 页尺寸无效", page_index + 1));
+        }
+
+        let longest_pt = page_w.max(page_h);
+        let scale = (target_max_dim as f32 / longest_pt).min(max_dpi as f32 / 72.0);
+        let bmp_w = ((page_w * scale).floor() as i32).max(1);
+        let bmp_h = ((page_h * scale).floor() as i32).max(1);
+
+        let rgba_res = render_page_to_rgba(funcs, page, bmp_w, bmp_h, page_index as i32);
+        unsafe { (funcs.close_page)(page) };
+        unsafe { (funcs.close_document)(doc) };
+        rgba_res.map(image::DynamicImage::ImageRgba8)
+    })
+}
+
+/// 逐页渲染 PDF 到 DynamicImage 列表（支持自适应 DPI，供 Linux render_and_ocr_pdf 使用）
+#[allow(dead_code)]
+pub fn render_pdf_pages_to_dynamic_images(
+    pdf_bytes: &[u8],
+    dpi: u32,
+    min_render_px: u32,
+) -> Result<Vec<(u32, image::DynamicImage, u32)>, String> {
+    if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭".to_string());
+    }
+    let pdf_len = pdf_bytes.len();
+    if pdf_len > i32::MAX as usize {
+        return Err(format!("PDF 文件过大 ({} bytes)", pdf_len));
+    }
+
+    with_pdfium(|funcs| {
+        let doc = unsafe {
+            (funcs.load_mem_document)(pdf_bytes.as_ptr() as *const c_void, pdf_len as i32, ptr::null())
+        };
+        if doc.is_null() {
+            let err = unsafe { (funcs.get_last_error)() };
+            return Err(format!("PDFium 无法加载 PDF 文档 (错误: {})", pdfium_err_desc(err)));
+        }
+        let page_count = unsafe { (funcs.get_page_count)(doc) };
+        if page_count <= 0 {
+            let err = unsafe { (funcs.get_last_error)() };
+            unsafe { (funcs.close_document)(doc) };
+            return Err(format!("PDF 文档没有页面 (错误: {})", pdfium_err_desc(err)));
+        }
+
+        let mut out = Vec::with_capacity(page_count as usize);
+        for page_idx in 0..page_count {
+            if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
+                unsafe { (funcs.close_document)(doc) };
+                return Err("应用正在关闭".to_string());
+            }
+            let page = unsafe { (funcs.load_page)(doc, page_idx) };
+            if page.is_null() {
+                let err = unsafe { (funcs.get_last_error)() };
+                unsafe { (funcs.close_document)(doc) };
+                return Err(format!("无法加载第 {} 页 (错误: {})", page_idx + 1, pdfium_err_desc(err)));
+            }
+            let page_w = unsafe { (funcs.get_page_width_f)(page) };
+            let page_h = unsafe { (funcs.get_page_height_f)(page) };
+            if page_w <= 0.0 || page_h <= 0.0 {
+                unsafe { (funcs.close_page)(page) };
+                unsafe { (funcs.close_document)(doc) };
+                return Err(format!("第 {} 页尺寸无效", page_idx + 1));
+            }
+            let longest_pt = page_w.max(page_h);
+            let base_px = longest_pt * dpi as f32 / 72.0;
+            let effective_dpi = if min_render_px == 0 || base_px >= min_render_px as f32 {
+                dpi
+            } else {
+                let needed = (min_render_px as f32 * 72.0 / longest_pt).ceil() as u32;
+                dpi.max(needed).min(1200)
+            };
+            let scale = effective_dpi as f32 / 72.0;
+            let bmp_w = ((page_w * scale).round() as i32).max(1);
+            let bmp_h = ((page_h * scale).round() as i32).max(1);
+
+            let rgba = match render_page_to_rgba(funcs, page, bmp_w, bmp_h, page_idx) {
+                Ok(img) => img,
+                Err(e) => {
+                    unsafe { (funcs.close_page)(page) };
+                    unsafe { (funcs.close_document)(doc) };
+                    return Err(e);
+                }
+            };
+            unsafe { (funcs.close_page)(page) };
+            out.push((page_idx as u32, image::DynamicImage::ImageRgba8(rgba), effective_dpi));
+        }
+
+        unsafe { (funcs.close_document)(doc) };
+        Ok(out)
+    })
 }
 
 pub struct RenderedImage {
@@ -343,6 +675,7 @@ pub fn render_pdf_to_images(
     Ok(results)
 }
 
+#[cfg(target_os = "windows")]
 pub fn pdfium_vector_print(
     pdf_bytes: &[u8],
     printer_name: &str,
@@ -481,15 +814,18 @@ pub fn pdfium_vector_print(
 
             let render_flags = FPDF_ANNOT | FPDF_PRINTING;
 
-            let seh_result = unsafe {
-                SafeCallRenderPage(
-                    funcs.render_page,
-                    print_dc.0 as *mut c_void,
-                    page,
-                    0, 0, printer_w, printer_h,
-                    0,
-                    render_flags,
-                )
+            let seh_result = match funcs.render_page {
+                Some(render_page_fn) => unsafe {
+                    SafeCallRenderPage(
+                        render_page_fn,
+                        print_dc.0 as *mut c_void,
+                        page,
+                        0, 0, printer_w, printer_h,
+                        0,
+                        render_flags,
+                    )
+                },
+                None => 1,
             };
 
             if seh_result == 0 {
@@ -620,6 +956,7 @@ pub fn pdfium_vector_print(
     })
 }
 
+#[cfg(target_os = "windows")]
 fn get_printer_default_devmode(printer_name: &str) -> Result<Vec<u8>, String> {
     use windows::Win32::Graphics::Printing::{OpenPrinterW, ClosePrinter, DocumentPropertiesW, PRINTER_DEFAULTSW};
     use windows::Win32::Foundation::{HANDLE, HWND};
@@ -693,6 +1030,7 @@ fn get_printer_default_devmode(printer_name: &str) -> Result<Vec<u8>, String> {
 /// 把改好的 DEVMODE 交回驱动合并一次（DM_IN_BUFFER | DM_OUT_BUFFER）。
 /// 部分驱动把双面等选项同时写进私有数据，只改 public 字段可能不生效；
 /// 合并失败或缓冲区不足时继续使用原 buffer，不阻断打印。
+#[cfg(target_os = "windows")]
 fn merge_devmode_with_driver(printer_name: &str, buf: &[u8]) -> Vec<u8> {
     use windows::Win32::Graphics::Printing::{OpenPrinterW, ClosePrinter, DocumentPropertiesW, PRINTER_DEFAULTSW};
     use windows::Win32::Foundation::{HANDLE, HWND};
@@ -752,6 +1090,7 @@ fn merge_devmode_with_driver(printer_name: &str, buf: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "windows")]
 fn build_dev_mode(
     base: Option<&mut [u8]>,
     copies: u32,
@@ -828,6 +1167,7 @@ fn build_dev_mode(
     Ok(buf)
 }
 
+#[cfg(target_os = "windows")]
 fn infer_paper_size(w: f32, h: f32) -> Option<u32> {
     let sizes: [(f32, f32, u32); 6] = [
         (210.0, 297.0, DMPAPER_A4),
