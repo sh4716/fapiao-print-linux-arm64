@@ -269,6 +269,7 @@ if [ "$MODE" = "ocr" ] || [ "$MODE" = "all" ]; then
         -DMNN_BUILD_CONVERTER=OFF \
         -DMNN_ARM82=OFF \
         -DMNN_SME2=OFF \
+        -DMNN_KLEIDIAI=OFF \
         -DMNN_SUPPORT_BF16=OFF \
         -DMNN_LOW_MEMORY=OFF
       cmake --build "$MNN_BUILD" --target MNN -j"$(nproc)"
